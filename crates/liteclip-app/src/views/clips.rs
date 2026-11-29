@@ -115,8 +115,8 @@ pub fn draw_clips_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui) 
             ui.label(RichText::new(msg).size(15.0).color(theme.text2));
         });
     } else {
-        // Responsive 16:9 clip card grid
-        let avail_w = ui.available_width().max(320.0);
+        // Responsive 16:9 clip card grid (virtualized via show_rows so 2,000+ clips stay instant & ultra-low RAM!)
+        let avail_w = (ui.available_width() - 14.0).max(320.0);
         let spacing = 12.0;
         let min_card_w = 248.0;
         let cols = ((avail_w + spacing) / (min_card_w + spacing))
@@ -124,6 +124,9 @@ pub fn draw_clips_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui) 
             .max(1.0) as usize;
         let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor();
         let thumb_h = (card_w * 9.0 / 16.0).floor();
+        let footer_h = 56.0;
+        let row_h = thumb_h + footer_h + spacing;
+        let total_rows = clips.len().div_ceil(cols);
 
         let mut open_id: Option<String> = None;
         let mut fav_toggle: Option<(String, bool)> = None;
@@ -135,8 +138,12 @@ pub fn draw_clips_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui) 
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for row in clips.chunks(cols) {
+            .show_rows(ui, row_h, total_rows, |ui, row_range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for row_idx in row_range {
+                    let start = row_idx * cols;
+                    let end = (start + cols).min(clips.len());
+                    let row = &clips[start..end];
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing;
                         for clip in row {
@@ -147,6 +154,8 @@ pub fn draw_clips_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui) 
                                 .inner_margin(Margin::same(0))
                                 .show(ui, |ui| {
                                     ui.set_width(card_w);
+                                    ui.set_min_height(thumb_h + footer_h);
+                                    ui.set_max_height(thumb_h + footer_h);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 0.0;
 
@@ -167,7 +176,8 @@ pub fn draw_clips_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui) 
                                             theme.surface2,
                                         );
 
-                                        if let Some(ref tp) = clip.thumb_path
+                                        if ui.is_rect_visible(thumb_rect)
+                                            && let Some(ref tp) = clip.thumb_path
                                             && let Some(tex) = app
                                                 .tex_cache
                                                 .get_or_load_local(tp, &app.tx, ctx)

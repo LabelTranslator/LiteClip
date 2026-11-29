@@ -108,24 +108,46 @@ pub enum AppEvent {
     WsMessage(WsIncoming),
 }
 
+struct LocalDecodeJob {
+    key: String,
+    path: PathBuf,
+    tx: Sender<AppEvent>,
+    ctx: egui::Context,
+}
+
 /// Bounded LRU-ish GPU texture cache for thumbnails, filmstrips, and remote previews.
-/// Keeps GPU & RAM usage lean even when browsing libraries with 1,000+ clips.
+/// Uses a single dedicated decode worker thread and a strict in-flight cap so libraries
+/// with thousands of clips stay at minimal RAM and zero thread spikes.
 pub struct TextureCache {
     textures: HashMap<String, TextureHandle>,
     order: VecDeque<String>,
     pending: HashSet<String>,
     failed: HashSet<String>,
     max_entries: usize,
+    worker_tx: Sender<LocalDecodeJob>,
 }
 
 impl TextureCache {
     pub fn new(max_entries: usize) -> Self {
+        let (worker_tx, worker_rx) = mpsc::channel::<LocalDecodeJob>();
+        let _ = std::thread::Builder::new()
+            .name("liteclip-thumbs".into())
+            .spawn(move || {
+                while let Ok(job) = worker_rx.recv() {
+                    let res = decode_local_image(&job.path);
+                    if job.tx.send(AppEvent::ImageDecoded(job.key, res)).is_err() {
+                        break;
+                    }
+                    job.ctx.request_repaint();
+                }
+            });
         Self {
             textures: HashMap::new(),
             order: VecDeque::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
             max_entries,
+            worker_tx,
         }
     }
 
@@ -146,16 +168,16 @@ impl TextureCache {
         if self.textures.contains_key(&key) {
             return self.textures.get(&key);
         }
-        if !self.pending.contains(&key) && !self.failed.contains(&key) {
+        if !self.pending.contains(&key)
+            && !self.failed.contains(&key)
+            && self.pending.len() < 16
+        {
             self.pending.insert(key.clone());
-            let path = path.to_path_buf();
-            let tx = tx.clone();
-            let ctx = ctx.clone();
-            let k = key.clone();
-            std::thread::spawn(move || {
-                let res = decode_local_image(&path);
-                let _ = tx.send(AppEvent::ImageDecoded(k, res));
-                ctx.request_repaint();
+            let _ = self.worker_tx.send(LocalDecodeJob {
+                key,
+                path: path.to_path_buf(),
+                tx: tx.clone(),
+                ctx: ctx.clone(),
             });
         }
         None
@@ -173,7 +195,10 @@ impl TextureCache {
         if self.textures.contains_key(&key) {
             return self.textures.get(&key);
         }
-        if !self.pending.contains(&key) && !self.failed.contains(&key) {
+        if !self.pending.contains(&key)
+            && !self.failed.contains(&key)
+            && self.pending.len() < 16
+        {
             self.pending.insert(key.clone());
             let url = url.to_string();
             let tx = tx.clone();
@@ -227,10 +252,13 @@ fn decode_local_image(path: &Path) -> Result<ColorImage, String> {
 }
 
 async fn fetch_and_decode_remote(url: &str, token: Option<&str>) -> Result<ColorImage, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("thumbnail http client")
+    });
     let mut req = client.get(url);
     if let Some(tok) = token
         && !tok.is_empty()
@@ -491,7 +519,7 @@ impl LiteClipApp {
             used_bytes,
             search: String::new(),
             sort: SortMode::Newest,
-            tex_cache: TextureCache::new(160),
+            tex_cache: TextureCache::new(96),
             selected_clip_id: None,
             timeline: None,
             timeline_loading: false,

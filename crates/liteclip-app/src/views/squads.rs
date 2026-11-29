@@ -299,7 +299,9 @@ pub fn draw_squads_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                                             },
                                             theme.surface2,
                                         );
-                                        if let Some(ref tu) = clip.thumb_url {
+                                        if ui.is_rect_visible(trect)
+                                            && let Some(ref tu) = clip.thumb_url
+                                        {
                                             let full_url = app.client.absolute_url(tu);
                                             if let Some(tex) = app.tex_cache.get_or_load_remote(
                                                 &full_url,
