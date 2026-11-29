@@ -1,0 +1,1399 @@
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::multipart::Field;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path as AxumPath, Query, State};
+use axum::http::header::{
+    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, RANGE,
+};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use liteclip_protocol::{
+    Album, AuthResponse, Channel, ChatMessage, ClipComment, CreateAlbumRequest,
+    CreateChannelRequest, CreateCommentRequest, CreateDmRequest, CreateSquadRequest,
+    DmConversation, ErrorResponse, HealthResponse, JoinSquadRequest, LoginRequest,
+    MessageAttachment, PROTOCOL_VERSION, ReactionSummary, RegisterRequest, SendMessageRequest,
+    ServerEvent, Squad, SquadClip, SquadDetail, ToggleReactionRequest, UpdateAlbumRequest,
+    UpdateProfileRequest, UserPublic,
+};
+use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio_util::io::ReaderStream;
+use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
+use uuid::Uuid;
+
+use crate::db::{
+    DbError, NewClipParams, UserRow, hash_password, random_color, verify_password,
+};
+use crate::state::AppState;
+use crate::ws;
+
+const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+
+// ---- Error Type ----
+
+pub enum ApiError {
+    BadRequest(String),
+    Unauthorized(String),
+    Forbidden(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(anyhow::Error),
+}
+
+impl From<DbError> for ApiError {
+    fn from(err: DbError) -> Self {
+        match err {
+            DbError::NotFound(m) => Self::NotFound(m.into()),
+            DbError::Conflict(m) => Self::Conflict(m),
+            DbError::Forbidden(m) => Self::Forbidden(m.into()),
+            DbError::BadRequest(m) => Self::BadRequest(m),
+            DbError::Internal(e) => Self::Internal(e),
+        }
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Internal(err)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, msg) = match self {
+            Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            Self::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
+            Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+            Self::NotFound(m) => (StatusCode::NOT_FOUND, m),
+            Self::Conflict(m) => (StatusCode::CONFLICT, m),
+            Self::Internal(err) => {
+                tracing::error!("internal server error: {err:#}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".into(),
+                )
+            }
+        };
+        (status, Json(ErrorResponse { error: msg })).into_response()
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+// ---- Auth Extractor ----
+
+struct AuthUser(UserRow);
+
+impl FromRequestParts<Arc<AppState>> for AuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let token = extract_token_from_parts(parts)
+            .ok_or_else(|| ApiError::Unauthorized("Missing authentication token".into()))?;
+        let user = state
+            .db
+            .get_user_by_token(&token)?
+            .ok_or_else(|| ApiError::Unauthorized("Invalid authentication token".into()))?;
+        Ok(Self(user))
+    }
+}
+
+fn extract_token_from_parts(parts: &Parts) -> Option<String> {
+    if let Some(val) = parts.headers.get(AUTHORIZATION)
+        && let Ok(s) = val.to_str()
+    {
+        let trimmed = s.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let tok = rest.trim();
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    if let Some(query) = parts.uri.query() {
+        for pair in query.split('&') {
+            if let Some(v) = pair.strip_prefix("token=")
+                && !v.is_empty()
+            {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+// ---- Router ----
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let upload_routes = Router::new()
+        .route("/api/squads/{id}/clips", post(upload_clip))
+        .route("/api/channels/{channel_id}/attachments", post(upload_attachment))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES));
+
+    Router::new()
+        .route("/api/health", get(health))
+        // Auth
+        .route("/api/auth/register", post(register))
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/me", get(get_me).patch(update_me))
+        // Squads
+        .route("/api/squads", get(list_squads).post(create_squad))
+        .route("/api/squads/join", post(join_squad))
+        .route("/api/squads/{id}", get(get_squad_detail))
+        .route("/api/squads/{id}/invite", post(regenerate_invite))
+        .route("/api/squads/{id}/leave", delete(leave_squad))
+        // Channels
+        .route("/api/squads/{id}/channels", post(create_channel))
+        .route(
+            "/api/squads/{id}/channels/{channel_id}",
+            delete(delete_channel),
+        )
+        // Albums
+        .route(
+            "/api/squads/{id}/albums",
+            get(list_albums).post(create_album),
+        )
+        .route(
+            "/api/albums/{album_id}",
+            patch(update_album).delete(delete_album),
+        )
+        .route(
+            "/api/albums/{album_id}/clips/{clip_id}",
+            post(add_clip_to_album).delete(remove_clip_from_album),
+        )
+        // Clips
+        .route("/api/squads/{id}/clips", get(list_clips))
+        .route("/api/clips/{clip_id}", get(get_clip).delete(delete_clip))
+        .route("/api/clips/{clip_id}/stream", get(stream_clip))
+        .route("/api/clips/{clip_id}/thumb", get(get_clip_thumb))
+        .route("/api/clips/{clip_id}/reactions", post(toggle_reaction))
+        .route(
+            "/api/clips/{clip_id}/comments",
+            get(list_comments).post(create_comment),
+        )
+        // Messages & Attachments
+        .route(
+            "/api/channels/{channel_id}/messages",
+            get(list_messages).post(send_message),
+        )
+        .route("/api/attachments/{att_id}", get(get_attachment))
+        // Direct Messages
+        .route("/api/dms", get(list_dms).post(create_dm))
+        // Browser watch page & WebSocket
+        .route("/watch/{clip_id}", get(watch_clip_page))
+        .route("/ws", get(ws::ws_handler))
+        .merge(upload_routes)
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+// ---- Health ----
+
+async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<HealthResponse>> {
+    let total_clips = state.db.total_clips()?;
+    let data_dir = state.data_dir.clone();
+    let storage_bytes = tokio::task::spawn_blocking(move || compute_dir_size(&data_dir))
+        .await
+        .unwrap_or(0);
+
+    Ok(Json(HealthResponse {
+        status: "ok".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        protocol_version: PROTOCOL_VERSION,
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        udp_voice_port: state.udp_voice_port,
+        active_ws_connections: state.ws_hub.active_connections(),
+        active_voice_rooms: state.voice_hub.active_room_count(),
+        total_clips,
+        storage_bytes,
+    }))
+}
+
+fn compute_dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            total = total.saturating_add(compute_dir_size(&entry.path()));
+        }
+    }
+    total
+}
+
+// ---- Auth ----
+
+async fn register(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterRequest>,
+) -> ApiResult<Json<AuthResponse>> {
+    let username = req.username.trim().to_string();
+    if !(2..=32).contains(&username.len())
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(ApiError::BadRequest(
+            "Username must be 2-32 chars using letters, numbers, _, ., or -".into(),
+        ));
+    }
+    if req.password.len() < 4 || req.password.len() > 256 {
+        return Err(ApiError::BadRequest(
+            "Password must be between 4 and 256 characters".into(),
+        ));
+    }
+
+    let display_name = req
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| username.clone());
+    if display_name.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "Display name must be at most 64 characters".into(),
+        ));
+    }
+
+    let avatar_color = req
+        .avatar_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(random_color);
+
+    let password = req.password;
+    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))??;
+
+    let (user, token) =
+        state
+            .db
+            .create_user(&username, &display_name, &password_hash, &avatar_color)?;
+
+    Ok(Json(AuthResponse {
+        token,
+        user: user.into_public(false),
+    }))
+}
+
+async fn login(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LoginRequest>,
+) -> ApiResult<Json<AuthResponse>> {
+    let username = req.username.trim();
+    if username.is_empty() || req.password.is_empty() {
+        return Err(ApiError::Unauthorized(
+            "Invalid username or password".into(),
+        ));
+    }
+    let user = state
+        .db
+        .get_user_by_username(username)?
+        .ok_or_else(|| ApiError::Unauthorized("Invalid username or password".into()))?;
+
+    let password = req.password;
+    let stored_hash = user.password_hash.clone();
+    let valid = tokio::task::spawn_blocking(move || verify_password(&password, &stored_hash))
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+
+    if !valid {
+        return Err(ApiError::Unauthorized(
+            "Invalid username or password".into(),
+        ));
+    }
+
+    let token = state.db.create_session(&user.id)?;
+    let online = state.ws_hub.is_online(&user.id);
+    Ok(Json(AuthResponse {
+        token,
+        user: user.into_public(online),
+    }))
+}
+
+async fn get_me(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Json<UserPublic>> {
+    let online = state.ws_hub.is_online(&user.id);
+    Ok(Json(user.into_public(online)))
+}
+
+async fn update_me(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<UpdateProfileRequest>,
+) -> ApiResult<Json<UserPublic>> {
+    let display_name = match req.display_name {
+        Some(ref s) => {
+            let t = s.trim();
+            if t.is_empty() || t.len() > 64 {
+                return Err(ApiError::BadRequest(
+                    "Display name must be 1-64 characters".into(),
+                ));
+            }
+            Some(t)
+        }
+        None => None,
+    };
+    let avatar_color = req
+        .avatar_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let updated = state
+        .db
+        .update_user_profile(&user.id, display_name, avatar_color)?;
+    let online = state.ws_hub.is_online(&updated.id);
+    Ok(Json(updated.into_public(online)))
+}
+
+// ---- Squads ----
+
+async fn list_squads(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Json<Vec<Squad>>> {
+    Ok(Json(state.db.list_user_squads(&user.id)?))
+}
+
+async fn create_squad(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<CreateSquadRequest>,
+) -> ApiResult<Json<SquadDetail>> {
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "Squad name must be 1-64 characters".into(),
+        ));
+    }
+    let color = req
+        .icon_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(random_color);
+
+    let squad_id = state.db.create_squad(&user.id, name, &color)?;
+    Ok(Json(state.build_squad_detail(&squad_id)?))
+}
+
+async fn join_squad(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<JoinSquadRequest>,
+) -> ApiResult<Json<SquadDetail>> {
+    let squad_id = state.db.join_squad_by_invite(&user.id, &req.invite_code)?;
+    Ok(Json(state.build_squad_detail(&squad_id)?))
+}
+
+async fn get_squad_detail(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+) -> ApiResult<Json<SquadDetail>> {
+    if !state.db.is_squad_member(&squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    Ok(Json(state.build_squad_detail(&squad_id)?))
+}
+
+async fn regenerate_invite(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+) -> ApiResult<Json<Squad>> {
+    let role = state
+        .db
+        .get_squad_role(&squad_id, &user.id)?
+        .ok_or_else(|| ApiError::Forbidden("Not a member of this squad".into()))?;
+    if role != "owner" && role != "admin" {
+        return Err(ApiError::Forbidden(
+            "Only squad owners or admins can regenerate invite codes".into(),
+        ));
+    }
+    Ok(Json(state.db.regenerate_invite_code(&squad_id)?))
+}
+
+async fn leave_squad(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let left_squad = state.db.leave_squad(&squad_id, &user.id)?;
+
+    if let Some(left) = state
+        .voice_hub
+        .leave_user_if_in_channels(&user.id, &left_squad.voice_channel_ids)
+    {
+        state.broadcast_to_squad(
+            &squad_id,
+            &ServerEvent::VoiceUserLeft {
+                channel_id: left.channel_id,
+                user_id: left.user_id,
+                speaker_id: left.speaker_id,
+            },
+            None,
+        );
+    }
+
+    for (clip_id, has_thumb) in left_squad.deleted_clips {
+        let _ = tokio::fs::remove_file(state.clip_path(&clip_id)).await;
+        if has_thumb {
+            let _ = tokio::fs::remove_file(state.thumb_path(&clip_id)).await;
+        }
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- Channels ----
+
+async fn create_channel(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+    Json(req): Json<CreateChannelRequest>,
+) -> ApiResult<Json<Channel>> {
+    if !state.db.is_squad_member(&squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "Channel name must be 1-64 characters".into(),
+        ));
+    }
+    let channel = state.db.create_squad_channel(&squad_id, name, req.kind)?;
+    Ok(Json(channel))
+}
+
+async fn delete_channel(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath((squad_id, channel_id)): AxumPath<(String, String)>,
+) -> ApiResult<StatusCode> {
+    if !state.db.is_squad_member(&squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    state.db.delete_squad_channel(&squad_id, &channel_id)?;
+
+    for left in state.voice_hub.kick_channel(&channel_id) {
+        state.broadcast_to_squad(
+            &squad_id,
+            &ServerEvent::VoiceUserLeft {
+                channel_id: left.channel_id,
+                user_id: left.user_id,
+                speaker_id: left.speaker_id,
+            },
+            None,
+        );
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- Albums ----
+
+async fn list_albums(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+) -> ApiResult<Json<Vec<Album>>> {
+    if !state.db.is_squad_member(&squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    Ok(Json(state.db.list_squad_albums(&squad_id)?))
+}
+
+async fn create_album(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+    Json(req): Json<CreateAlbumRequest>,
+) -> ApiResult<Json<Album>> {
+    if !state.db.is_squad_member(&squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "Album name must be 1-64 characters".into(),
+        ));
+    }
+    let album = state
+        .db
+        .create_album(&squad_id, &user.id, name, req.description.trim())?;
+    state.broadcast_to_squad(
+        &squad_id,
+        &ServerEvent::AlbumUpdated {
+            squad_id: squad_id.clone(),
+            album: album.clone(),
+        },
+        None,
+    );
+    Ok(Json(album))
+}
+
+async fn update_album(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(album_id): AxumPath<String>,
+    Json(req): Json<UpdateAlbumRequest>,
+) -> ApiResult<Json<Album>> {
+    let existing = state.db.get_album(&album_id)?;
+    if !state.db.is_squad_member(&existing.squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    let name = match req.name {
+        Some(ref s) => {
+            let t = s.trim();
+            if t.is_empty() || t.len() > 64 {
+                return Err(ApiError::BadRequest(
+                    "Album name must be 1-64 characters".into(),
+                ));
+            }
+            Some(t)
+        }
+        None => None,
+    };
+    let description = req.description.as_deref().map(str::trim);
+    let album = state.db.update_album(&album_id, name, description)?;
+    state.broadcast_to_squad(
+        &album.squad_id,
+        &ServerEvent::AlbumUpdated {
+            squad_id: album.squad_id.clone(),
+            album: album.clone(),
+        },
+        None,
+    );
+    Ok(Json(album))
+}
+
+async fn delete_album(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(album_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let existing = state.db.get_album(&album_id)?;
+    if !state.db.is_squad_member(&existing.squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    state.db.delete_album(&album_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn add_clip_to_album(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath((album_id, clip_id)): AxumPath<(String, String)>,
+) -> ApiResult<Json<Album>> {
+    let existing = state.db.get_album(&album_id)?;
+    if !state.db.is_squad_member(&existing.squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    let album = state.db.add_clip_to_album(&album_id, &clip_id)?;
+    state.broadcast_to_squad(
+        &album.squad_id,
+        &ServerEvent::AlbumUpdated {
+            squad_id: album.squad_id.clone(),
+            album: album.clone(),
+        },
+        None,
+    );
+    Ok(Json(album))
+}
+
+async fn remove_clip_from_album(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath((album_id, clip_id)): AxumPath<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let existing = state.db.get_album(&album_id)?;
+    if !state.db.is_squad_member(&existing.squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    let album = state.db.remove_clip_from_album(&album_id, &clip_id)?;
+    let squad_id = album.squad_id.clone();
+    state.broadcast_to_squad(
+        &squad_id,
+        &ServerEvent::AlbumUpdated {
+            squad_id: squad_id.clone(),
+            album,
+        },
+        None,
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- Clips ----
+
+#[derive(Debug, Deserialize)]
+struct ClipsQuery {
+    album_id: Option<String>,
+    q: Option<String>,
+}
+
+async fn list_clips(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+    Query(query): Query<ClipsQuery>,
+) -> ApiResult<Json<Vec<SquadClip>>> {
+    if !state.db.is_squad_member(&squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    let clips = state.db.list_squad_clips(
+        &squad_id,
+        &user.id,
+        query.album_id.as_deref(),
+        query.q.as_deref(),
+    )?;
+    Ok(Json(clips))
+}
+
+async fn upload_clip(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<SquadClip>> {
+    if !state.db.is_squad_member(&squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+
+    let clip_id = Uuid::new_v4().to_string();
+    let clip_dest = state.clip_path(&clip_id);
+    let thumb_dest = state.thumb_path(&clip_id);
+
+    let mut video_size: Option<u64> = None;
+    let mut has_thumb = false;
+    let mut title: Option<String> = None;
+    let mut description = String::new();
+    let mut game: Option<String> = None;
+    let mut duration = 0.0f64;
+    let mut width = 0i32;
+    let mut height = 0i32;
+    let mut album_id: Option<String> = None;
+    let mut post_channel_id: Option<String> = None;
+
+    let parse_res: ApiResult<()> = async {
+        while let Some(mut field) = multipart
+            .next_field()
+            .await
+            .map_err(|e| ApiError::BadRequest(format!("Multipart error: {e}")))?
+        {
+            let name = field.name().unwrap_or("").to_string();
+            match name.as_str() {
+                "video" => {
+                    let bytes = stream_field_to_file(&mut field, &clip_dest).await?;
+                    video_size = Some(bytes);
+                }
+                "thumb" => {
+                    let bytes = stream_field_to_file(&mut field, &thumb_dest).await?;
+                    if bytes > 0 {
+                        has_thumb = true;
+                    } else {
+                        let _ = tokio::fs::remove_file(&thumb_dest).await;
+                    }
+                }
+                "title" => {
+                    title = Some(read_text_field(field).await?);
+                }
+                "description" => {
+                    description = read_text_field(field).await?;
+                }
+                "game" => {
+                    let v = read_text_field(field).await?;
+                    let t = v.trim();
+                    game = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
+                }
+                "duration" => {
+                    let v = read_text_field(field).await?;
+                    if let Ok(d) = v.trim().parse::<f64>()
+                        && d.is_finite()
+                        && d >= 0.0
+                    {
+                        duration = d;
+                    }
+                }
+                "width" => {
+                    let v = read_text_field(field).await?;
+                    if let Ok(w) = v.trim().parse::<i32>() {
+                        width = w.max(0);
+                    }
+                }
+                "height" => {
+                    let v = read_text_field(field).await?;
+                    if let Ok(h) = v.trim().parse::<i32>() {
+                        height = h.max(0);
+                    }
+                }
+                "album_id" => {
+                    let v = read_text_field(field).await?;
+                    let t = v.trim();
+                    album_id = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
+                }
+                "post_channel_id" => {
+                    let v = read_text_field(field).await?;
+                    let t = v.trim();
+                    post_channel_id = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = parse_res {
+        cleanup_upload_files(&clip_dest, &thumb_dest).await;
+        return Err(err);
+    }
+
+    let Some(size_bytes) = video_size.filter(|&s| s > 0) else {
+        cleanup_upload_files(&clip_dest, &thumb_dest).await;
+        return Err(ApiError::BadRequest(
+            "Required non-empty 'video' file field is missing".into(),
+        ));
+    };
+
+    let clean_title = title.as_deref().map(str::trim).unwrap_or("").to_string();
+    if clean_title.is_empty() || clean_title.len() > 160 {
+        cleanup_upload_files(&clip_dest, &thumb_dest).await;
+        return Err(ApiError::BadRequest(
+            "Required 'title' field must be 1-160 characters".into(),
+        ));
+    }
+
+    let created = state.db.create_clip(NewClipParams {
+        id: clip_id,
+        squad_id: squad_id.clone(),
+        uploader_id: user.id,
+        title: clean_title,
+        description: description.trim().to_string(),
+        game,
+        duration,
+        width,
+        height,
+        size_bytes: size_bytes as i64,
+        has_thumb,
+        album_id,
+        post_channel_id,
+    });
+
+    let (clip, updated_album, posted_msg) = match created {
+        Ok(res) => res,
+        Err(err) => {
+            cleanup_upload_files(&clip_dest, &thumb_dest).await;
+            return Err(err.into());
+        }
+    };
+
+    state.broadcast_to_squad(
+        &squad_id,
+        &ServerEvent::ClipPosted {
+            squad_id: squad_id.clone(),
+            clip: clip.clone(),
+        },
+        None,
+    );
+    if let Some(album) = updated_album {
+        state.broadcast_to_squad(
+            &squad_id,
+            &ServerEvent::AlbumUpdated {
+                squad_id: squad_id.clone(),
+                album,
+            },
+            None,
+        );
+    }
+    if let Some(message) = posted_msg {
+        let ch_id = message.channel_id.clone();
+        state.broadcast_to_channel(
+            &ch_id,
+            &ServerEvent::MessageCreated { message },
+            None,
+        );
+    }
+
+    Ok(Json(clip))
+}
+
+async fn get_clip(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(clip_id): AxumPath<String>,
+) -> ApiResult<Json<SquadClip>> {
+    let clip = state.db.get_clip(&clip_id, Some(&user.id))?;
+    if !state.db.is_squad_member(&clip.squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    Ok(Json(clip))
+}
+
+async fn delete_clip(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(clip_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let had_thumb = state.db.delete_clip(&clip_id, &user.id)?;
+    let _ = tokio::fs::remove_file(state.clip_path(&clip_id)).await;
+    if had_thumb {
+        let _ = tokio::fs::remove_file(state.thumb_path(&clip_id)).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn stream_clip(
+    State(state): State<Arc<AppState>>,
+    AxumPath(clip_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    // Verify clip exists in DB before serving file.
+    let _ = state.db.get_clip(&clip_id, None)?;
+    let path = state.clip_path(&clip_id);
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| ApiError::NotFound("Clip media file not found".into()))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+    let file_len = meta.len();
+
+    if let Some(range_val) = headers.get(RANGE) {
+        let range_str = range_val
+            .to_str()
+            .map_err(|_| ApiError::BadRequest("Invalid Range header".into()))?;
+        let Some((start, end)) = parse_byte_range(range_str, file_len) else {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            resp.headers_mut()
+                .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{file_len}")) {
+                resp.headers_mut().insert(CONTENT_RANGE, cr);
+            }
+            return Ok(resp);
+        };
+
+        let chunk_len = end - start + 1;
+        file.seek(SeekFrom::Start(start))
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?;
+        let stream = ReaderStream::new(file.take(chunk_len));
+
+        let mut resp = Response::new(Body::from_stream(stream));
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        let h = resp.headers_mut();
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+        h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        h.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{file_len}"))
+                .map_err(|e| ApiError::Internal(e.into()))?,
+        );
+        h.insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&chunk_len.to_string())
+                .map_err(|e| ApiError::Internal(e.into()))?,
+        );
+        return Ok(resp);
+    }
+
+    let stream = ReaderStream::new(file);
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&file_len.to_string()).map_err(|e| ApiError::Internal(e.into()))?,
+    );
+    Ok(resp)
+}
+
+fn parse_byte_range(header: &str, file_len: u64) -> Option<(u64, u64)> {
+    if file_len == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+
+    if start_s.is_empty() {
+        // Suffix byte range: bytes=-N
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = file_len.saturating_sub(suffix);
+        Some((start, file_len - 1))
+    } else {
+        let start: u64 = start_s.parse().ok()?;
+        if start >= file_len {
+            return None;
+        }
+        let end = if end_s.is_empty() {
+            file_len - 1
+        } else {
+            end_s.parse::<u64>().ok()?.min(file_len - 1)
+        };
+        if start > end {
+            return None;
+        }
+        Some((start, end))
+    }
+}
+
+async fn get_clip_thumb(
+    State(state): State<Arc<AppState>>,
+    AxumPath(clip_id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let clip = state.db.get_clip(&clip_id, None)?;
+    if !clip.has_thumb {
+        return Err(ApiError::NotFound("Clip has no thumbnail".into()));
+    }
+    let file = tokio::fs::File::open(state.thumb_path(&clip_id))
+        .await
+        .map_err(|_| ApiError::NotFound("Thumbnail file not found".into()))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+    let stream = ReaderStream::new(file);
+
+    let mut resp = Response::new(Body::from_stream(stream));
+    let h = resp.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    h.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&meta.len().to_string()).map_err(|e| ApiError::Internal(e.into()))?,
+    );
+    h.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    Ok(resp)
+}
+
+async fn toggle_reaction(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(clip_id): AxumPath<String>,
+    Json(req): Json<ToggleReactionRequest>,
+) -> ApiResult<Json<Vec<ReactionSummary>>> {
+    let clip = state.db.get_clip(&clip_id, Some(&user.id))?;
+    if !state.db.is_squad_member(&clip.squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    let emoji = req.emoji.trim();
+    if emoji.is_empty() || emoji.len() > 32 {
+        return Err(ApiError::BadRequest("Invalid emoji".into()));
+    }
+    let summary = state.db.toggle_reaction(&clip_id, &user.id, emoji)?;
+    Ok(Json(summary))
+}
+
+async fn list_comments(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(clip_id): AxumPath<String>,
+) -> ApiResult<Json<Vec<ClipComment>>> {
+    let clip = state.db.get_clip(&clip_id, Some(&user.id))?;
+    if !state.db.is_squad_member(&clip.squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    Ok(Json(state.db.list_clip_comments(&clip_id)?))
+}
+
+async fn create_comment(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(clip_id): AxumPath<String>,
+    Json(req): Json<CreateCommentRequest>,
+) -> ApiResult<Json<ClipComment>> {
+    let clip = state.db.get_clip(&clip_id, Some(&user.id))?;
+    if !state.db.is_squad_member(&clip.squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    let content = req.content.trim();
+    if content.is_empty() || content.len() > 2000 {
+        return Err(ApiError::BadRequest(
+            "Comment must be 1-2000 characters".into(),
+        ));
+    }
+    Ok(Json(state.db.create_clip_comment(&clip_id, &user.id, content)?))
+}
+
+// ---- Messages & Attachments ----
+
+#[derive(Debug, Deserialize)]
+struct MessagesQuery {
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn list_messages(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(channel_id): AxumPath<String>,
+    Query(query): Query<MessagesQuery>,
+) -> ApiResult<Json<Vec<ChatMessage>>> {
+    let _ = state.db.user_has_channel_access(&channel_id, &user.id)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let messages = state
+        .db
+        .list_channel_messages(&channel_id, &user.id, query.before, limit)?;
+    Ok(Json(messages))
+}
+
+async fn send_message(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(channel_id): AxumPath<String>,
+    Json(req): Json<SendMessageRequest>,
+) -> ApiResult<Json<ChatMessage>> {
+    let _ = state.db.user_has_channel_access(&channel_id, &user.id)?;
+    let content = req.content.trim();
+    if content.is_empty() && req.clip_id.is_none() && req.attachment_id.is_none() {
+        return Err(ApiError::BadRequest("Message cannot be empty".into()));
+    }
+    if content.len() > 4000 {
+        return Err(ApiError::BadRequest(
+            "Message must be at most 4000 characters".into(),
+        ));
+    }
+    let message = state.db.create_message(
+        &channel_id,
+        &user.id,
+        content,
+        req.clip_id.as_deref(),
+        req.attachment_id.as_deref(),
+    )?;
+    state.broadcast_to_channel(
+        &channel_id,
+        &ServerEvent::MessageCreated {
+            message: message.clone(),
+        },
+        None,
+    );
+    Ok(Json(message))
+}
+
+async fn upload_attachment(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(channel_id): AxumPath<String>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<MessageAttachment>> {
+    let _ = state.db.user_has_channel_access(&channel_id, &user.id)?;
+
+    let att_id = Uuid::new_v4().to_string();
+    let dest = state.attachment_path(&att_id);
+
+    let mut uploaded: Option<(String, String, u64)> = None;
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("Multipart error: {e}")))?
+    {
+        if field.name() == Some("file") {
+            let filename = field
+                .file_name()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("attachment")
+                .to_string();
+            let content_type = field
+                .content_type()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let size = stream_field_to_file(&mut field, &dest).await?;
+            uploaded = Some((filename, content_type, size));
+            break;
+        }
+    }
+
+    let Some((filename, content_type, size)) = uploaded else {
+        let _ = tokio::fs::remove_file(&dest).await;
+        return Err(ApiError::BadRequest(
+            "Required 'file' multipart field is missing".into(),
+        ));
+    };
+
+    match state
+        .db
+        .create_attachment(&att_id, &user.id, &filename, &content_type, size as i64)
+    {
+        Ok(row) => Ok(Json(row.into_public())),
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&dest).await;
+            Err(err.into())
+        }
+    }
+}
+
+async fn get_attachment(
+    State(state): State<Arc<AppState>>,
+    AuthUser(_user): AuthUser,
+    AxumPath(att_id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let att = state.db.get_attachment(&att_id)?;
+    let file = tokio::fs::File::open(state.attachment_path(&att_id))
+        .await
+        .map_err(|_| ApiError::NotFound("Attachment file not found".into()))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+    let stream = ReaderStream::new(file);
+
+    let mut resp = Response::new(Body::from_stream(stream));
+    let h = resp.headers_mut();
+    let content_type = HeaderValue::from_str(&att.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    h.insert(CONTENT_TYPE, content_type);
+    h.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&meta.len().to_string()).map_err(|e| ApiError::Internal(e.into()))?,
+    );
+    let safe_name: String = att
+        .filename
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n'))
+        .collect();
+    if let Ok(disp) = HeaderValue::from_str(&format!("inline; filename=\"{safe_name}\"")) {
+        h.insert(CONTENT_DISPOSITION, disp);
+    }
+    Ok(resp)
+}
+
+// ---- Direct Messages ----
+
+async fn list_dms(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Json<Vec<DmConversation>>> {
+    let mut dms = state.db.list_dms(&user.id)?;
+    for dm in &mut dms {
+        dm.peer.online = state.ws_hub.is_online(&dm.peer.id);
+    }
+    Ok(Json(dms))
+}
+
+async fn create_dm(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<CreateDmRequest>,
+) -> ApiResult<Json<DmConversation>> {
+    let username = req.username.trim();
+    if username.is_empty() {
+        return Err(ApiError::BadRequest("Username is required".into()));
+    }
+    let mut dm = state.db.get_or_create_dm(&user.id, username)?;
+    dm.peer.online = state.ws_hub.is_online(&dm.peer.id);
+    Ok(Json(dm))
+}
+
+// ---- Browser Watch Page ----
+
+async fn watch_clip_page(
+    State(state): State<Arc<AppState>>,
+    AxumPath(clip_id): AxumPath<String>,
+) -> ApiResult<Html<String>> {
+    let clip = state.db.get_clip(&clip_id, None)?;
+    let title = escape_html(&clip.title);
+    let uploader = escape_html(&clip.uploader_name);
+    let description = escape_html(&clip.description);
+    let game_badge = clip
+        .game
+        .as_deref()
+        .map(|g| format!("<span class=\"badge\">{}</span>", escape_html(g)))
+        .unwrap_or_default();
+    let poster_attr = clip
+        .thumb_url
+        .as_deref()
+        .map(|u| format!(" poster=\"{}\"", escape_html(u)))
+        .unwrap_or_default();
+    let stream_url = escape_html(&clip.stream_url);
+    let desc_html = if description.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"desc\">{description}</p>")
+    };
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} — LiteClip</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; min-height: 100vh; background: #0b0d12; color: #f3f4f6;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+  }}
+  .card {{
+    width: 100%; max-width: 1040px; background: #141822;
+    border: 1px solid #242a3a; border-radius: 16px; overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  }}
+  video {{ width: 100%; max-height: 75vh; display: block; background: #000; }}
+  .meta {{ padding: 20px 24px; }}
+  .top {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
+  h1 {{ margin: 0; font-size: 1.25rem; font-weight: 600; }}
+  .badge {{
+    font-size: 0.78rem; padding: 3px 10px; border-radius: 999px;
+    background: #232946; color: #a5b4fc; border: 1px solid #353f6e;
+  }}
+  .by {{ margin-top: 8px; color: #9ca3af; font-size: 0.9rem; }}
+  .desc {{ margin: 12px 0 0; color: #d1d5db; line-height: 1.5; white-space: pre-wrap; }}
+</style>
+</head>
+<body>
+  <main class="card">
+    <video controls playsinline preload="metadata"{poster_attr}>
+      <source src="{stream_url}" type="video/mp4">
+    </video>
+    <section class="meta">
+      <div class="top">
+        <h1>{title}</h1>
+        {game_badge}
+      </div>
+      <div class="by">Uploaded by <strong>{uploader}</strong></div>
+      {desc_html}
+    </section>
+  </main>
+</body>
+</html>"#
+    );
+
+    Ok(Html(html))
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+// ---- Streaming Upload Helpers ----
+
+async fn read_text_field(field: Field<'_>) -> ApiResult<String> {
+    field
+        .text()
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("Invalid multipart text field: {e}")))
+}
+
+fn temp_path_for(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+async fn stream_field_to_file(field: &mut Field<'_>, dest: &Path) -> ApiResult<u64> {
+    let tmp = temp_path_for(dest);
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+
+    let mut written = 0u64;
+    let write_res: ApiResult<()> = async {
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| ApiError::BadRequest(format!("Failed reading upload stream: {e}")))?
+        {
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| ApiError::Internal(e.into()))?;
+            written = written.saturating_add(chunk.len() as u64);
+        }
+        file.flush()
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?;
+        Ok(())
+    }
+    .await;
+
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+
+    if let Err(err) = tokio::fs::rename(&tmp, dest).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ApiError::Internal(err.into()));
+    }
+
+    Ok(written)
+}
+
+async fn cleanup_upload_files(clip_dest: &Path, thumb_dest: &Path) {
+    let _ = tokio::fs::remove_file(clip_dest).await;
+    let _ = tokio::fs::remove_file(temp_path_for(clip_dest)).await;
+    let _ = tokio::fs::remove_file(thumb_dest).await;
+    let _ = tokio::fs::remove_file(temp_path_for(thumb_dest)).await;
+}

@@ -1,0 +1,34 @@
+[package]
+name = "liteclip-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "LiteClip"
+path = "src/main.rs"
+
+[dependencies]
+liteclip-protocol = { path = "../liteclip-protocol" }
+liteclip-core = { path = "../liteclip-core" }
+liteclip-net = { path = "../liteclip-net" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "ico"] }
+tray-icon = "0.20"
+global-hotkey = "0.7"
+rfd = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot = "0.12"
+open = "5"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

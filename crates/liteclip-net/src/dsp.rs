@@ -1,0 +1,845 @@
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, bail};
+use nnnoiseless::DenoiseState;
+use opus2::{Application, Bandwidth, Bitrate, Channels, Decoder, Encoder, Signal};
+
+/// Voice pipeline sample rate (48 kHz, native for both RNNoise and Opus).
+pub const VOICE_SAMPLE_RATE: u32 = 48_000;
+
+/// Opus 20ms mono frame length at 48 kHz.
+pub const OPUS_FRAME_SAMPLES: usize = 960;
+
+/// RNNoise 10ms mono frame length at 48 kHz.
+pub const RNNOISE_FRAME_SAMPLES: usize = 480;
+
+/// Default VoIP Opus bitrate (40 kbps mono = crisp voice at ~100 bytes/packet).
+pub const DEFAULT_OPUS_BITRATE: i32 = 40_000;
+
+/// Default VAD hangover in 20ms frames (15 frames = 300ms so word endings never clip).
+pub const DEFAULT_VAD_HANGOVER_FRAMES: u32 = 15;
+
+const _: () = assert!(RNNOISE_FRAME_SAMPLES == DenoiseState::FRAME_SIZE);
+const _: () = assert!(OPUS_FRAME_SAMPLES == RNNOISE_FRAME_SAMPLES * 2);
+
+/// Compute normalized RMS in `[0.0, 1.0]` and dBFS (clamped to `-120.0` for silence).
+pub fn compute_rms_and_db(samples: &[i16]) -> (f32, f32) {
+    if samples.is_empty() {
+        return (0.0, -120.0);
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let f = s as f64 / 32768.0;
+            f * f
+        })
+        .sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt().clamp(0.0, 1.0) as f32;
+    let db = if rms > 1e-6 {
+        20.0 * rms.log10()
+    } else {
+        -120.0
+    };
+    (rms, db)
+}
+
+/// Real-time pure-Rust RNNoise suppressor (`nnnoiseless`) operating on 20ms (960-sample) 48 kHz frames.
+pub struct VoiceNoiseSuppressor {
+    state: Box<DenoiseState<'static>>,
+}
+
+impl Default for VoiceNoiseSuppressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VoiceNoiseSuppressor {
+    pub fn new() -> Self {
+        Self {
+            state: DenoiseState::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = DenoiseState::new();
+    }
+
+    /// Denoise a 960-sample (20ms @ 48 kHz) frame as two 480-sample RNNoise chunks.
+    /// Returns `(denoised_i16_960, max_vad_prob)`.
+    pub fn process_frame(
+        &mut self,
+        input: &[i16; OPUS_FRAME_SAMPLES],
+    ) -> ([i16; OPUS_FRAME_SAMPLES], f32) {
+        let mut out = [0i16; OPUS_FRAME_SAMPLES];
+        let mut in_chunk = [0.0f32; RNNOISE_FRAME_SAMPLES];
+        let mut out_chunk = [0.0f32; RNNOISE_FRAME_SAMPLES];
+        let mut max_vad = 0.0f32;
+
+        for half in 0..2 {
+            let offset = half * RNNOISE_FRAME_SAMPLES;
+            for i in 0..RNNOISE_FRAME_SAMPLES {
+                // nnnoiseless expects f32 values scaled to i16 range [-32768.0, 32767.0].
+                in_chunk[i] = input[offset + i] as f32;
+            }
+            let vad = self.state.process_frame(&mut out_chunk, &in_chunk);
+            if vad.is_finite() {
+                max_vad = max_vad.max(vad.clamp(0.0, 1.0));
+            }
+            for i in 0..RNNOISE_FRAME_SAMPLES {
+                let s = out_chunk[i];
+                out[offset + i] = if s.is_finite() {
+                    s.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                } else {
+                    0
+                };
+            }
+        }
+
+        (out, max_vad)
+    }
+}
+
+/// Output of a single VAD frame evaluation.
+#[derive(Debug, Clone, Copy)]
+pub struct VadDecision {
+    pub speaking: bool,
+    pub rms: f32,
+    pub db: f32,
+}
+
+/// Voice Activity Detector combining RMS dB threshold, optional RNNoise speech probability,
+/// and a smooth hangover timer so word endings never get clipped.
+#[derive(Debug, Clone)]
+pub struct VoiceActivityDetector {
+    threshold_db: f32,
+    hangover_frames: u32,
+    hangover_remaining: u32,
+}
+
+impl VoiceActivityDetector {
+    pub fn new(threshold_db: f32) -> Self {
+        Self::with_hangover(threshold_db, DEFAULT_VAD_HANGOVER_FRAMES)
+    }
+
+    pub fn with_hangover(threshold_db: f32, hangover_frames: u32) -> Self {
+        Self {
+            threshold_db,
+            hangover_frames,
+            hangover_remaining: 0,
+        }
+    }
+
+    pub fn set_threshold_db(&mut self, threshold_db: f32) {
+        self.threshold_db = threshold_db;
+    }
+
+    pub fn threshold_db(&self) -> f32 {
+        self.threshold_db
+    }
+
+    pub fn reset(&mut self) {
+        self.hangover_remaining = 0;
+    }
+
+    /// Evaluate a frame of PCM audio and optional RNNoise speech probability (`0.0..=1.0`).
+    pub fn process(&mut self, samples: &[i16], rnnoise_vad: Option<f32>) -> VadDecision {
+        let (rms, db) = compute_rms_and_db(samples);
+
+        let triggered = match rnnoise_vad {
+            None => db >= self.threshold_db,
+            Some(prob) => {
+                let above_rms = db >= self.threshold_db;
+                let speech_likely = prob >= 0.35;
+                let strong_speech = prob >= 0.70 && db >= (self.threshold_db - 6.0);
+                let loud_signal = db >= (self.threshold_db + 15.0);
+                (above_rms && speech_likely) || strong_speech || loud_signal
+            }
+        };
+
+        let speaking = if triggered {
+            self.hangover_remaining = self.hangover_frames;
+            true
+        } else if self.hangover_remaining > 0 {
+            self.hangover_remaining -= 1;
+            true
+        } else {
+            false
+        };
+
+        VadDecision { speaking, rms, db }
+    }
+}
+
+/// Streaming linear resampler with fractional phase accumulator for click-free conversion
+/// across arbitrary audio callback boundaries (e.g., 44.1 kHz / 96 kHz <-> 48 kHz).
+#[derive(Debug, Clone)]
+pub struct SimpleResampler {
+    in_rate: u32,
+    out_rate: u32,
+    channels: usize,
+    step: f64,
+    pos: f64,
+    prev_frame: Vec<f32>,
+}
+
+impl SimpleResampler {
+    pub fn new(in_rate: u32, out_rate: u32, channels: usize) -> Self {
+        let in_rate = in_rate.max(1);
+        let out_rate = out_rate.max(1);
+        let channels = channels.max(1);
+        Self {
+            in_rate,
+            out_rate,
+            channels,
+            step: in_rate as f64 / out_rate as f64,
+            pos: 0.0,
+            prev_frame: vec![0.0; channels],
+        }
+    }
+
+    pub fn in_rate(&self) -> u32 {
+        self.in_rate
+    }
+
+    pub fn out_rate(&self) -> u32 {
+        self.out_rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0.0;
+        self.prev_frame.fill(0.0);
+    }
+
+    /// Resample interleaved `f32` frames and append to `output`.
+    pub fn process_f32(&mut self, input: &[f32], output: &mut Vec<f32>) {
+        let ch = self.channels;
+        let frames = input.len() / ch;
+        if frames == 0 {
+            return;
+        }
+        if self.in_rate == self.out_rate {
+            output.extend_from_slice(&input[..frames * ch]);
+            self.prev_frame
+                .copy_from_slice(&input[(frames - 1) * ch..frames * ch]);
+            return;
+        }
+
+        let est_out = ((frames as f64 / self.step).ceil() as usize + 2) * ch;
+        output.reserve(est_out);
+
+        let limit = (frames - 1) as f64;
+        while self.pos < limit {
+            if self.pos < 0.0 {
+                let frac = (self.pos + 1.0) as f32;
+                let inv = 1.0 - frac;
+                for c in 0..ch {
+                    output.push(self.prev_frame[c] * inv + input[c] * frac);
+                }
+            } else {
+                let idx = self.pos as usize;
+                let frac = (self.pos - idx as f64) as f32;
+                let inv = 1.0 - frac;
+                let base0 = idx * ch;
+                let base1 = (idx + 1) * ch;
+                for c in 0..ch {
+                    output.push(input[base0 + c] * inv + input[base1 + c] * frac);
+                }
+            }
+            self.pos += self.step;
+        }
+
+        self.prev_frame
+            .copy_from_slice(&input[(frames - 1) * ch..frames * ch]);
+        self.pos -= frames as f64;
+    }
+
+    /// Resample interleaved `i16` frames and append to `output`.
+    pub fn process_i16(&mut self, input: &[i16], output: &mut Vec<i16>) {
+        let ch = self.channels;
+        let frames = input.len() / ch;
+        if frames == 0 {
+            return;
+        }
+        if self.in_rate == self.out_rate {
+            output.extend_from_slice(&input[..frames * ch]);
+            for c in 0..ch {
+                self.prev_frame[c] = input[(frames - 1) * ch + c] as f32;
+            }
+            return;
+        }
+
+        let est_out = ((frames as f64 / self.step).ceil() as usize + 2) * ch;
+        output.reserve(est_out);
+
+        let limit = (frames - 1) as f64;
+        while self.pos < limit {
+            if self.pos < 0.0 {
+                let frac = (self.pos + 1.0) as f32;
+                let inv = 1.0 - frac;
+                for c in 0..ch {
+                    let v = self.prev_frame[c] * inv + input[c] as f32 * frac;
+                    output.push(v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+                }
+            } else {
+                let idx = self.pos as usize;
+                let frac = (self.pos - idx as f64) as f32;
+                let inv = 1.0 - frac;
+                let base0 = idx * ch;
+                let base1 = (idx + 1) * ch;
+                for c in 0..ch {
+                    let v = input[base0 + c] as f32 * inv + input[base1 + c] as f32 * frac;
+                    output.push(v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+                }
+            }
+            self.pos += self.step;
+        }
+
+        for c in 0..ch {
+            self.prev_frame[c] = input[(frames - 1) * ch + c] as f32;
+        }
+        self.pos -= frames as f64;
+    }
+}
+
+/// Pure-Rust Opus VoIP encoder (`opus2` with `backend-mousiki`), 48 kHz mono.
+pub struct OpusVoiceEncoder {
+    encoder: Encoder,
+}
+
+impl OpusVoiceEncoder {
+    pub fn new() -> Result<Self> {
+        Self::with_bitrate(DEFAULT_OPUS_BITRATE)
+    }
+
+    pub fn with_bitrate(bitrate_bps: i32) -> Result<Self> {
+        let mut encoder = Encoder::new(VOICE_SAMPLE_RATE, Channels::Mono, Application::Voip)
+            .context("create Opus VoIP encoder")?;
+        encoder
+            .set_bitrate(Bitrate::Bits(bitrate_bps))
+            .context("set Opus bitrate")?;
+        encoder
+            .set_signal(Signal::Voice)
+            .context("set Opus voice signal hint")?;
+        // Pure SILK wideband (0..8 kHz speech) avoids a `mousiki 0.2.1` CELT hybrid-band
+        // lowband overlap bug in `celt/bands.rs` while preserving crisp VoIP speech + FEC.
+        encoder
+            .set_max_bandwidth(Bandwidth::Wideband)
+            .context("set Opus max bandwidth")?;
+        let _ = encoder.set_inband_fec(true);
+        let _ = encoder.set_packet_loss_perc(5);
+        Ok(Self { encoder })
+    }
+
+    pub fn encode_i16(&mut self, pcm: &[i16]) -> Result<Vec<u8>> {
+        if pcm.len() != OPUS_FRAME_SAMPLES {
+            bail!(
+                "OpusVoiceEncoder expects {OPUS_FRAME_SAMPLES} samples, got {}",
+                pcm.len()
+            );
+        }
+        self.encoder
+            .encode_vec(pcm, liteclip_protocol::MAX_VOICE_PAYLOAD)
+            .context("encode Opus frame")
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.encoder.reset_state().context("reset Opus encoder")
+    }
+}
+
+/// Pure-Rust Opus VoIP decoder (`opus2` with `backend-mousiki`), 48 kHz mono.
+pub struct OpusVoiceDecoder {
+    decoder: Decoder,
+}
+
+impl OpusVoiceDecoder {
+    pub fn new() -> Result<Self> {
+        let decoder =
+            Decoder::new(VOICE_SAMPLE_RATE, Channels::Mono).context("create Opus decoder")?;
+        Ok(Self { decoder })
+    }
+
+    pub fn decode_i16(&mut self, packet: &[u8]) -> Result<[i16; OPUS_FRAME_SAMPLES]> {
+        if packet.is_empty() {
+            return self.decode_plc();
+        }
+        let mut out = [0i16; OPUS_FRAME_SAMPLES];
+        let decoded = self
+            .decoder
+            .decode(packet, &mut out, false)
+            .context("decode Opus packet")?;
+        if decoded < OPUS_FRAME_SAMPLES {
+            out[decoded..].fill(0);
+        }
+        Ok(out)
+    }
+
+    /// Generate a 20ms packet-loss concealment frame (960 samples).
+    pub fn decode_plc(&mut self) -> Result<[i16; OPUS_FRAME_SAMPLES]> {
+        let mut out = [0i16; OPUS_FRAME_SAMPLES];
+        let decoded = self
+            .decoder
+            .decode(&[], &mut out, false)
+            .context("decode Opus PLC frame")?;
+        if decoded < OPUS_FRAME_SAMPLES {
+            out[decoded..].fill(0);
+        }
+        Ok(out)
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.decoder.reset_state().context("reset Opus decoder")
+    }
+}
+
+/// Combined 48 kHz mono VoIP Opus encoder + decoder pair.
+pub struct OpusVoiceCodec {
+    encoder: OpusVoiceEncoder,
+    decoder: OpusVoiceDecoder,
+}
+
+impl OpusVoiceCodec {
+    pub fn new() -> Result<Self> {
+        Self::with_bitrate(DEFAULT_OPUS_BITRATE)
+    }
+
+    pub fn with_bitrate(bitrate_bps: i32) -> Result<Self> {
+        Ok(Self {
+            encoder: OpusVoiceEncoder::with_bitrate(bitrate_bps)?,
+            decoder: OpusVoiceDecoder::new()?,
+        })
+    }
+
+    pub fn encode_i16(&mut self, pcm: &[i16]) -> Result<Vec<u8>> {
+        self.encoder.encode_i16(pcm)
+    }
+
+    pub fn decode_i16(&mut self, packet: &[u8]) -> Result<[i16; OPUS_FRAME_SAMPLES]> {
+        self.decoder.decode_i16(packet)
+    }
+
+    pub fn decode_plc(&mut self) -> Result<[i16; OPUS_FRAME_SAMPLES]> {
+        self.decoder.decode_plc()
+    }
+}
+
+/// Result of popping the next 20ms playout slot from [`JitterBuffer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JitterPop {
+    Packet(Vec<u8>),
+    Plc,
+    Silence,
+}
+
+/// Sequence-ordered per-speaker jitter buffer handling `u16` wraparound,
+/// priming cushion, packet loss detection, and max latency capping.
+#[derive(Debug, Clone)]
+pub struct JitterBuffer {
+    min_delay_frames: usize,
+    max_queue_frames: usize,
+    packets: BTreeMap<i64, Vec<u8>>,
+    next_seq: Option<i64>,
+    priming: bool,
+    priming_waits: usize,
+    empty_ticks: usize,
+}
+
+impl Default for JitterBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JitterBuffer {
+    pub const DEFAULT_MIN_DELAY_FRAMES: usize = 2;
+    pub const DEFAULT_MAX_QUEUE_FRAMES: usize = 12;
+
+    pub fn new() -> Self {
+        Self::with_limits(Self::DEFAULT_MIN_DELAY_FRAMES, Self::DEFAULT_MAX_QUEUE_FRAMES)
+    }
+
+    pub fn with_limits(min_delay_frames: usize, max_queue_frames: usize) -> Self {
+        let min_delay = min_delay_frames.max(1);
+        let max_queue = max_queue_frames.max(min_delay);
+        Self {
+            min_delay_frames: min_delay,
+            max_queue_frames: max_queue,
+            packets: BTreeMap::new(),
+            next_seq: None,
+            priming: true,
+            priming_waits: 0,
+            empty_ticks: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.packets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    pub fn reset(&mut self) {
+        self.packets.clear();
+        self.next_seq = None;
+        self.priming = true;
+        self.priming_waits = 0;
+        self.empty_ticks = 0;
+    }
+
+    pub fn push(&mut self, seq: u16, payload: Vec<u8>) {
+        self.empty_ticks = 0;
+
+        let unwrapped = match self.next_seq {
+            None => {
+                let s = seq as i64;
+                self.next_seq = Some(s);
+                self.priming = true;
+                self.priming_waits = 0;
+                s
+            }
+            Some(base) => {
+                let base_u16 = (base & 0xFFFF) as u16;
+                let delta = seq.wrapping_sub(base_u16) as i16 as i64;
+                let jump_limit = (self.max_queue_frames as i64) * 4;
+
+                if delta.abs() > jump_limit {
+                    // Speaker reset sequence numbers or was silent across a huge gap; re-sync.
+                    self.packets.clear();
+                    let s = seq as i64;
+                    self.next_seq = Some(s);
+                    self.priming = true;
+                    self.priming_waits = 0;
+                    s
+                } else if delta < 0 {
+                    if self.priming && delta >= -(self.max_queue_frames as i64) {
+                        // Earlier packet arrived out-of-order while still priming.
+                        let s = base + delta;
+                        self.next_seq = Some(s);
+                        s
+                    } else {
+                        // Too late (already played or skipped); discard.
+                        return;
+                    }
+                } else {
+                    base + delta
+                }
+            }
+        };
+
+        self.packets.insert(unwrapped, payload);
+
+        while self.packets.len() > self.max_queue_frames {
+            self.packets.pop_first();
+        }
+        if let (Some(next), Some((&first_key, _))) = (self.next_seq, self.packets.first_key_value())
+            && first_key > next
+            && self.packets.len() >= self.max_queue_frames
+        {
+            self.next_seq = Some(first_key);
+        }
+
+        if self.priming && self.packets.len() >= self.min_delay_frames {
+            self.priming = false;
+            self.priming_waits = 0;
+        }
+    }
+
+    pub fn pop(&mut self) -> JitterPop {
+        if self.packets.is_empty() {
+            self.empty_ticks = self.empty_ticks.saturating_add(1);
+            if self.empty_ticks >= 3 {
+                self.priming = true;
+                self.priming_waits = 0;
+                self.next_seq = None;
+            }
+            return JitterPop::Silence;
+        }
+
+        if self.priming {
+            self.priming_waits += 1;
+            if self.priming_waits < self.min_delay_frames {
+                return JitterPop::Silence;
+            }
+            self.priming = false;
+            self.priming_waits = 0;
+        }
+
+        let Some(mut expected) = self.next_seq else {
+            let (&first_key, _) = self.packets.first_key_value().unwrap();
+            let pkt = self.packets.remove(&first_key).unwrap();
+            self.next_seq = Some(first_key + 1);
+            return JitterPop::Packet(pkt);
+        };
+
+        if let Some(pkt) = self.packets.remove(&expected) {
+            self.next_seq = Some(expected + 1);
+            return JitterPop::Packet(pkt);
+        }
+
+        // Missing expected sequence number while later packets are buffered.
+        if let Some((&earliest, _)) = self.packets.first_key_value() {
+            if earliest > expected + self.max_queue_frames as i64 {
+                // Gap too wide for PLC; fast-forward to earliest available packet.
+                expected = earliest;
+                let pkt = self.packets.remove(&expected).unwrap();
+                self.next_seq = Some(expected + 1);
+                return JitterPop::Packet(pkt);
+            }
+            self.next_seq = Some(expected + 1);
+            return JitterPop::Plc;
+        }
+
+        JitterPop::Silence
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine_wave(freq_hz: f32, sample_rate: u32, samples: usize, amp: f32) -> Vec<i16> {
+        (0..samples)
+            .map(|i| {
+                let t = i as f32 / sample_rate as f32;
+                let v = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * amp;
+                v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opus_codec_roundtrip_and_plc() {
+        let mut codec = OpusVoiceCodec::new().expect("init OpusVoiceCodec");
+        let full_sine = sine_wave(440.0, VOICE_SAMPLE_RATE, OPUS_FRAME_SAMPLES * 6, 16_000.0);
+
+        let mut last_packet = Vec::new();
+        let mut decoded_all = Vec::new();
+
+        for chunk in full_sine.as_chunks::<OPUS_FRAME_SAMPLES>().0 {
+            let pkt = codec.encode_i16(chunk).expect("encode 20ms frame");
+            assert!(
+                !pkt.is_empty() && pkt.len() <= 250,
+                "unexpected compressed Opus size: {} bytes",
+                pkt.len()
+            );
+            last_packet = pkt;
+            let pcm = codec.decode_i16(&last_packet).expect("decode 20ms frame");
+            assert_eq!(pcm.len(), OPUS_FRAME_SAMPLES);
+            decoded_all.extend_from_slice(&pcm);
+        }
+
+        // Verify compressed packet size is in the typical VoIP range (~40..160 bytes).
+        assert!(
+            (20..=200).contains(&last_packet.len()),
+            "last Opus packet size was {}",
+            last_packet.len()
+        );
+
+        // After Opus lookahead settles (frames 2..6), decoded signal has strong energy and
+        // high normalized cross-correlation with the 440 Hz input (accounting for codec delay).
+        let tail_in = &full_sine[OPUS_FRAME_SAMPLES * 2..];
+        let tail_out = &decoded_all[OPUS_FRAME_SAMPLES * 2..];
+        let (in_rms, _) = compute_rms_and_db(tail_in);
+        let (out_rms, _) = compute_rms_and_db(tail_out);
+        assert!(
+            out_rms > in_rms * 0.5,
+            "decoded energy too low: in_rms={in_rms}, out_rms={out_rms}"
+        );
+
+        // Search small codec delay window (0..400 samples) for high waveform correlation.
+        let mut best_corr = 0.0f64;
+        let window = OPUS_FRAME_SAMPLES * 2;
+        for lag in 0..400usize {
+            let mut dot = 0.0f64;
+            let mut e_in = 0.0f64;
+            let mut e_out = 0.0f64;
+            for i in 0..window {
+                let x = tail_in[i] as f64;
+                let y = tail_out[i + lag] as f64;
+                dot += x * y;
+                e_in += x * x;
+                e_out += y * y;
+            }
+            let corr = dot / (e_in.sqrt() * e_out.sqrt() + 1e-9);
+            if corr > best_corr {
+                best_corr = corr;
+            }
+        }
+        assert!(
+            best_corr > 0.85,
+            "expected high correlation with 440 Hz sine, got {best_corr}"
+        );
+
+        // Verify PLC produces 960 valid samples with non-zero continuity.
+        let plc = codec.decode_plc().expect("decode PLC");
+        assert_eq!(plc.len(), OPUS_FRAME_SAMPLES);
+        let (plc_rms, _) = compute_rms_and_db(&plc);
+        assert!(plc_rms > 0.0, "PLC frame should continue signal energy");
+    }
+
+    #[test]
+    fn noise_suppressor_handles_silence_noise_and_speech_like() {
+        let mut ns = VoiceNoiseSuppressor::new();
+
+        // 1. Silent frame
+        let silence = [0i16; OPUS_FRAME_SAMPLES];
+        let (out_sil, vad_sil) = ns.process_frame(&silence);
+        assert_eq!(out_sil.len(), OPUS_FRAME_SAMPLES);
+        assert!(vad_sil.is_finite() && (0.0..=1.0).contains(&vad_sil));
+
+        // 2. Deterministic pseudo-white noise frame
+        let mut noise = [0i16; OPUS_FRAME_SAMPLES];
+        let mut state: u32 = 0x1234_5678;
+        for s in &mut noise {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *s = ((state >> 16) as i16) / 8;
+        }
+        let (out_noise, vad_noise) = ns.process_frame(&noise);
+        assert_eq!(out_noise.len(), OPUS_FRAME_SAMPLES);
+        assert!(vad_noise.is_finite() && (0.0..=1.0).contains(&vad_noise));
+
+        // 3. Multi-harmonic speech-like waveform
+        let mut speech = [0i16; OPUS_FRAME_SAMPLES];
+        for (i, s) in speech.iter_mut().enumerate() {
+            let t = i as f32 / VOICE_SAMPLE_RATE as f32;
+            let v = (2.0 * std::f32::consts::PI * 180.0 * t).sin() * 9000.0
+                + (2.0 * std::f32::consts::PI * 540.0 * t).sin() * 6000.0
+                + (2.0 * std::f32::consts::PI * 1100.0 * t).sin() * 4000.0;
+            *s = v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        }
+        let mut last_out = [0i16; OPUS_FRAME_SAMPLES];
+        let mut last_vad = 0.0f32;
+        for _ in 0..5 {
+            let (out, vad) = ns.process_frame(&speech);
+            last_out = out;
+            last_vad = vad;
+        }
+        assert_eq!(last_out.len(), OPUS_FRAME_SAMPLES);
+        assert!(last_vad.is_finite() && (0.0..=1.0).contains(&last_vad));
+    }
+
+    #[test]
+    fn vad_silence_activation_and_hangover() {
+        let mut vad = VoiceActivityDetector::with_hangover(-42.0, 4);
+        let silence = [0i16; OPUS_FRAME_SAMPLES];
+        let loud = sine_wave(300.0, VOICE_SAMPLE_RATE, OPUS_FRAME_SAMPLES, 12_000.0);
+
+        // Silence stays inactive
+        assert!(!vad.process(&silence, Some(0.0)).speaking);
+        assert!(!vad.process(&silence, None).speaking);
+
+        // Loud signal activates
+        let d = vad.process(&loud, Some(0.85));
+        assert!(d.speaking);
+        assert!(d.rms > 0.2);
+
+        // Hangover keeps active for exactly 4 silent frames, then drops to inactive
+        for _ in 0..4 {
+            assert!(vad.process(&silence, Some(0.0)).speaking);
+        }
+        assert!(!vad.process(&silence, Some(0.0)).speaking);
+    }
+
+    #[test]
+    fn resampler_44100_48000_roundtrip() {
+        let freq = 440.0;
+        let in_44k = sine_wave(freq, 44_100, 44_100, 16_000.0);
+
+        // Stream in uneven chunks (like OS audio callbacks) 44.1k -> 48k -> 44.1k
+        let mut up = SimpleResampler::new(44_100, 48_000, 1);
+        let mut mid_48k = Vec::new();
+        for chunk in in_44k.chunks(441) {
+            up.process_i16(chunk, &mut mid_48k);
+        }
+        assert!(
+            (47_990..=48_010).contains(&mid_48k.len()),
+            "expected ~48000 samples, got {}",
+            mid_48k.len()
+        );
+
+        let mut down = SimpleResampler::new(48_000, 44_100, 1);
+        let mut out_44k = Vec::new();
+        for chunk in mid_48k.chunks(960) {
+            down.process_i16(chunk, &mut out_44k);
+        }
+        assert!(
+            (44_085..=44_115).contains(&out_44k.len()),
+            "expected ~44100 samples, got {}",
+            out_44k.len()
+        );
+
+        // Verify waveform smoothness (no clicks/spikes) and high correlation with original 440 Hz sine.
+        let mut max_step = 0i32;
+        for w in out_44k[500..40_000].windows(2) {
+            max_step = max_step.max((w[1] as i32 - w[0] as i32).abs());
+        }
+        // Max adjacent sample diff for 440 Hz @ 44.1k amp 16000 is ~1003; allow small headroom.
+        assert!(max_step < 1500, "detected click/discontinuity: max_step={max_step}");
+
+        // Correlation with original allowing 0..5 sample phase offset from lookahead.
+        let mut best_corr = 0.0f64;
+        for lag in 0..8usize {
+            let mut dot = 0.0f64;
+            let mut e1 = 0.0f64;
+            let mut e2 = 0.0f64;
+            for i in 1000..10_000 {
+                let a = in_44k[i] as f64;
+                let b = out_44k[i + lag] as f64;
+                dot += a * b;
+                e1 += a * a;
+                e2 += b * b;
+            }
+            best_corr = best_corr.max(dot / (e1.sqrt() * e2.sqrt() + 1e-9));
+        }
+        assert!(best_corr > 0.99, "expected >0.99 correlation, got {best_corr}");
+    }
+
+    #[test]
+    fn jitter_buffer_reordering_wraparound_and_plc() {
+        // 1. Out-of-order reordering: 10, 12, 11 -> plays 10, 11, 12
+        let mut jb = JitterBuffer::new();
+        jb.push(10, vec![10]);
+        jb.push(12, vec![12]);
+        jb.push(11, vec![11]);
+        assert_eq!(jb.pop(), JitterPop::Packet(vec![10]));
+        assert_eq!(jb.pop(), JitterPop::Packet(vec![11]));
+        assert_eq!(jb.pop(), JitterPop::Packet(vec![12]));
+        assert_eq!(jb.pop(), JitterPop::Silence);
+
+        // 2. u16::MAX -> 0 wraparound (including out-of-order across wrap)
+        let mut jb_wrap = JitterBuffer::new();
+        jb_wrap.push(u16::MAX - 1, vec![1]);
+        jb_wrap.push(0, vec![3]);
+        jb_wrap.push(u16::MAX, vec![2]);
+        jb_wrap.push(1, vec![4]);
+        assert_eq!(jb_wrap.pop(), JitterPop::Packet(vec![1]));
+        assert_eq!(jb_wrap.pop(), JitterPop::Packet(vec![2]));
+        assert_eq!(jb_wrap.pop(), JitterPop::Packet(vec![3]));
+        assert_eq!(jb_wrap.pop(), JitterPop::Packet(vec![4]));
+        assert_eq!(jb_wrap.pop(), JitterPop::Silence);
+
+        // 3. Missing seq triggers PLC then resumes ordered playback
+        let mut jb_plc = JitterBuffer::new();
+        jb_plc.push(50, vec![50]);
+        jb_plc.push(52, vec![52]);
+        assert_eq!(jb_plc.pop(), JitterPop::Packet(vec![50]));
+        assert_eq!(jb_plc.pop(), JitterPop::Plc);
+        assert_eq!(jb_plc.pop(), JitterPop::Packet(vec![52]));
+        assert_eq!(jb_plc.pop(), JitterPop::Silence);
+
+        // 4. Max queue cap prevents unbounded latency buildup
+        let mut jb_cap = JitterBuffer::new();
+        for seq in 0u16..20 {
+            jb_cap.push(seq, vec![seq as u8]);
+        }
+        assert_eq!(jb_cap.len(), JitterBuffer::DEFAULT_MAX_QUEUE_FRAMES);
+        assert_eq!(jb_cap.pop(), JitterPop::Packet(vec![8]));
+    }
+}
