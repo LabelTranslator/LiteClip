@@ -9,4 +9,4 @@ pub use ws::*;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_HTTP_PORT: u16 = 8480;
 pub const DEFAULT_UDP_VOICE_PORT: u16 = 8481;
-pub const DEFAULT_SERVER_URL: &str = "http://100.108.251.44:8480";
+pub const DEFAULT_SERVER_URL: &str = "https://liteclip.labeltranslator.com";

@@ -133,7 +133,7 @@ pub fn draw_chat_voice_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut
                                 && voice_status.channel_id.as_deref() == Some(ch.id.as_str());
                             let btn = egui::Button::new(
                                 RichText::new(format!(
-                                    "ðŸ”Š  {}{}",
+                                    "🔊  {}{}",
                                     ch.name,
                                     if in_this { "  (Joined)" } else { "" }
                                 ))
@@ -173,9 +173,9 @@ pub fn draw_chat_voice_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut
                                         );
                                         let mut lbl = p.display_name.clone();
                                         if p.deafened {
-                                            lbl.push_str(" ðŸ”‡");
+                                            lbl.push_str(" 🔇");
                                         } else if p.muted {
-                                            lbl.push_str(" ðŸŽ™Ã—");
+                                            lbl.push_str(" 🎙×");
                                         }
                                         ui.label(
                                             RichText::new(lbl).size(12.0).color(if is_speaking {
@@ -342,10 +342,11 @@ pub fn draw_chat_voice_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut
                     .unwrap_or_else(|| "# channel".into())
             };
 
-            // Chat header
+            // Chat header (includes instant 1-on-1 Call button for DMs!)
+            let mut dm_call_toggle: Option<(String, String, bool)> = None;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(header_title)
+                    RichText::new(&header_title)
                         .size(17.0)
                         .strong()
                         .color(theme.text),
@@ -361,7 +362,40 @@ pub fn draw_chat_voice_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut
                             .color(theme.text3),
                     );
                 }
+
+                if app.active_channel_is_dm {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let in_this_dm_call = voice_status.connected
+                            && voice_status.channel_id.as_deref() == Some(cid.as_str());
+                        let peer_in_call = app
+                            .voice_rooms
+                            .get(&cid)
+                            .is_some_and(|r| !r.participants.is_empty());
+                        if in_this_dm_call {
+                            if ui.add(danger_button(&theme, "Leave Call")).clicked() {
+                                dm_call_toggle = Some((cid.clone(), header_title.clone(), false));
+                            }
+                        } else {
+                            let lbl = if peer_in_call {
+                                "📞 Join Call"
+                            } else {
+                                "📞 Start Call"
+                            };
+                            if ui.add(primary_button(&theme, lbl)).clicked() {
+                                dm_call_toggle =
+                                    Some((cid.clone(), format!("Call · {header_title}"), true));
+                            }
+                        }
+                    });
+                }
             });
+            if let Some((call_cid, call_name, join)) = dm_call_toggle {
+                if join {
+                    app.join_voice_channel(call_cid, call_name);
+                } else {
+                    app.leave_voice();
+                }
+            }
             ui.separator();
 
             // Composer at bottom + Scrollable messages in middle
@@ -453,7 +487,7 @@ pub fn draw_chat_voice_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut
                                                 ui.painter().text(
                                                     tr.center(),
                                                     egui::Align2::CENTER_CENTER,
-                                                    "â–¶",
+                                                    "▶",
                                                     egui::FontId::proportional(20.0),
                                                     Color32::WHITE,
                                                 );
@@ -505,7 +539,7 @@ pub fn draw_chat_voice_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut
                                         .add(subtle_button(
                                             &theme,
                                             &format!(
-                                                "ðŸ“Ž {} ({})",
+                                                "📎 {} ({})",
                                                 att.filename,
                                                 format_bytes(att.size_bytes.max(0) as u64)
                                             ),
@@ -530,7 +564,7 @@ pub fn draw_chat_voice_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut
             let mut send_now = false;
             ui.horizontal(|ui| {
                 if ui
-                    .add(subtle_button(&theme, "ðŸ“Ž"))
+                    .add(subtle_button(&theme, "📎"))
                     .on_hover_text("Attach image or file")
                     .clicked()
                     && let Some(path) = rfd::FileDialog::new().pick_file()
@@ -562,7 +596,7 @@ pub fn draw_chat_voice_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut
                 }
 
                 if ui
-                    .add(subtle_button(&theme, "ðŸŽ¬"))
+                    .add(subtle_button(&theme, "🎬"))
                     .on_hover_text("Embed a Squad Clip")
                     .clicked()
                 {
@@ -626,17 +660,20 @@ fn draw_voice_stage_card(
                     .as_deref()
                     .unwrap_or("Voice Room");
                 ui.label(
-                    RichText::new(format!("ðŸ”Š {room}"))
+                    RichText::new(format!("🔊 {room}"))
                         .size(15.0)
                         .strong()
                         .color(theme.green),
                 );
                 let transport_badge = match status.transport {
                     VoiceTransportMode::Udp => match status.ping_ms {
-                        Some(ms) => format!("UDP Â· {ms} ms"),
+                        Some(ms) => format!("UDP · {ms} ms"),
                         None => "UDP".into(),
                     },
-                    VoiceTransportMode::WebSocket => "WebSocket Relay".into(),
+                    VoiceTransportMode::WebSocket => match status.ping_ms {
+                        Some(ms) => format!("Cloud Voice · {ms} ms"),
+                        None => "Cloud Voice".into(),
+                    },
                     VoiceTransportMode::Connecting => "Connecting...".into(),
                 };
                 egui::Frame::NONE
@@ -653,7 +690,7 @@ fn draw_voice_stage_card(
                     .inner_margin(Margin::symmetric(7, 2))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new("â— Per-person clip voice tracks active")
+                            RichText::new("● Per-person clip voice tracks active")
                                 .size(11.0)
                                 .color(theme.green),
                         );
@@ -785,7 +822,7 @@ fn draw_voice_stage_card(
                             });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                let ml = if peer.local_muted { "ðŸ”‡" } else { "ðŸ”Š" };
+                                let ml = if peer.local_muted { "🔇" } else { "🔊" };
                                 if ui.add(subtle_button(&theme, ml)).clicked() {
                                     peer_mute_updates
                                         .push((peer.user_id.clone(), !peer.local_muted));
@@ -841,7 +878,7 @@ fn draw_chat_modals(app: &mut LiteClipApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut app.new_channel_kind, ChannelKind::Text, "# Text");
-                    ui.selectable_value(&mut app.new_channel_kind, ChannelKind::Voice, "ðŸ”Š Voice");
+                    ui.selectable_value(&mut app.new_channel_kind, ChannelKind::Voice, "🔊 Voice");
                 });
                 ui.add_space(6.0);
                 ui.label("Channel Name");
@@ -918,7 +955,7 @@ fn draw_chat_modals(app: &mut LiteClipApp, ctx: &egui::Context) {
                             if ui
                                 .add(subtle_button(
                                     &theme,
-                                    &format!("ðŸŽ¬ {}  (by {})", c.title, c.uploader_name),
+                                    &format!("🎬 {}  (by {})", c.title, c.uploader_name),
                                 ))
                                 .clicked()
                             {

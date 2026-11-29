@@ -13,15 +13,15 @@ Native Rust rewrite of LiteClip with full v1.0.9 recording/editing parity plus *
 ## Running
 
 - **Desktop App:** `target\release\LiteClip.exe`
+  - Connects automatically out-of-the-box to **`https://liteclip.labeltranslator.com`** (no Tailscale or server config required for friends).
   - Reads your existing `C:\Users\filip\Videos\LiteClip` library and `%APPDATA%\LiteClip\settings.txt` directly.
-  - Defaults to Mac mini server `http://100.108.251.44:8480` (UDP voice `:8481`).
+  - Add friends by username in **Friends**, start 1-on-1 DM voice calls, or add friends directly to any Squad by username.
   - Run headless diagnostics: `LiteClip.exe --smoke-test`
   - Start hidden in system tray: `LiteClip.exe --minimized`
-- **Mac mini Server (`launchd`):**
-  - Binary: `~/liteclip-server/target/release/liteclip-server`
-  - Service: `~/Library/LaunchAgents/com.liteclip.server.plist`
+- **Mac mini Server + Cloudflare Tunnel (`launchd`):**
+  - Server service: `~/Library/LaunchAgents/com.liteclip.server.plist` (`~/liteclip-server/target/release/liteclip-server`)
+  - Tunnel service: `~/Library/LaunchAgents/com.liteclip.tunnel.plist` (`https://liteclip.labeltranslator.com` -> `http://127.0.0.1:8480`)
   - Data & Logs: `~/liteclip-data/` (`liteclip.db`, `clips/`, `thumbs/`, `attachments/`, `server.log`)
-  - Ports: TCP `8480` (HTTP/WS), UDP `8481` (Voice)
 
 ## Building & Testing
 

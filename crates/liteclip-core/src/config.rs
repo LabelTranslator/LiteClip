@@ -392,7 +392,14 @@ impl Config {
                 "accent" if Self::is_color(v) => cfg.accent = v_low,
 
                 // Squads & Voice keys
-                "serverurl" if !v.is_empty() => cfg.server_url = v.to_string(),
+                "serverurl" if !v.is_empty() => {
+                    // Seamlessly migrate initial local Tailscale IP to the public Cloudflare domain.
+                    if v.eq_ignore_ascii_case("http://100.108.251.44:8480") {
+                        cfg.server_url = liteclip_protocol::DEFAULT_SERVER_URL.to_string();
+                    } else {
+                        cfg.server_url = v.to_string();
+                    }
+                }
                 "authtoken" => cfg.auth_token = v.to_string(),
                 "username" => cfg.username = v.to_string(),
                 "voicenoisesuppression" => cfg.voice_noise_suppression = parse_bool(),

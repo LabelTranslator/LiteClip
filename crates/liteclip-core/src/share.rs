@@ -520,7 +520,7 @@ pub fn prepare_for_squad(
         enc,
         clip_path,
         info,
-        250 * 1024 * 1024,
+        90 * 1000 * 1000, // fits cleanly under Cloudflare Tunnel's 100 MB request cap
         start,
         end,
         progress,

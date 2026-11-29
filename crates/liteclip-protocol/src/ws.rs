@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::models::{Album, ChatMessage, SquadClip, VoiceParticipant, VoiceRoomState};
+use crate::models::{Album, ChatMessage, FriendEntry, Squad, SquadClip, VoiceParticipant, VoiceRoomState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -66,6 +66,16 @@ pub enum ServerEvent {
     PresenceUpdated {
         user_id: String,
         online: bool,
+    },
+    FriendUpdated {
+        entry: FriendEntry,
+    },
+    FriendRemoved {
+        user_id: String,
+    },
+    SquadInvited {
+        squad: Squad,
+        invited_by: String,
     },
     VoiceJoined {
         channel_id: String,

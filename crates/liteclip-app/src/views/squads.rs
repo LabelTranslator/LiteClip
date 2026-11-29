@@ -8,7 +8,7 @@ use crate::theme::{
     paint_avatar, primary_button, subtle_button,
 };
 
-const QUICK_EMOJIS: &[&str] = &["ðŸ”¥", "ðŸ˜‚", "ðŸ’€", "ðŸŽ¯"];
+const QUICK_EMOJIS: &[&str] = &["🔥", "😂", "💀", "🎯"];
 
 pub fn draw_squads_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui) {
     let theme = app.theme;
@@ -112,7 +112,7 @@ pub fn draw_squads_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                 let online = detail.members.iter().filter(|m| m.user.online).count();
                 ui.label(
                     RichText::new(format!(
-                        "{} member(s) ({} online) Â· {} album(s) Â· {} clip(s)",
+                        "{} member(s) ({} online) · {} album(s) · {} clip(s)",
                         detail.members.len(),
                         online,
                         detail.albums.len(),
@@ -127,11 +127,18 @@ pub fn draw_squads_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                 if ui.add(primary_button(&theme, "+ New Album")).clicked() {
                     app.create_album_open = true;
                 }
+                if ui.add(primary_button(&theme, "+ Add Member")).clicked() {
+                    app.invite_member_open = true;
+                }
                 let invite_btn = subtle_button(
                     &theme,
-                    &format!("Invite: {} (Copy)", detail.squad.invite_code),
+                    &format!("Code: {}", detail.squad.invite_code),
                 );
-                if ui.add(invite_btn).clicked() {
+                if ui
+                    .add(invite_btn)
+                    .on_hover_text("Click to copy optional invite code")
+                    .clicked()
+                {
                     let _ = win32::copy_text_to_clipboard(&detail.squad.invite_code);
                     app.push_toast(
                         format!("Copied invite code: {}", detail.squad.invite_code),
@@ -162,7 +169,7 @@ pub fn draw_squads_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
             let mut delete_album_id: Option<String> = None;
             for alb in &detail.albums {
                 let active = app.active_album_id.as_deref() == Some(alb.id.as_str());
-                let lbl = format!("ðŸ“ {} ({})", alb.name, alb.clip_count);
+                let lbl = format!("📁 {} ({})", alb.name, alb.clip_count);
                 let resp = ui.add(if active {
                     primary_button(&theme, &lbl)
                 } else {
@@ -315,7 +322,7 @@ pub fn draw_squads_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                                             p.text(
                                                 trect.center(),
                                                 egui::Align2::CENTER_CENTER,
-                                                "â–¶",
+                                                "▶",
                                                 egui::FontId::proportional(26.0),
                                                 theme.text3,
                                             );
@@ -371,7 +378,7 @@ pub fn draw_squads_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                                                     );
                                                     ui.label(
                                                         RichText::new(format!(
-                                                            "{} Â· {}",
+                                                            "{} · {}",
                                                             clip.uploader_name,
                                                             format_relative_time(clip.created_at)
                                                         ))
@@ -423,7 +430,7 @@ pub fn draw_squads_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                                                         |ui| {
                                                             ui.label(
                                                                 RichText::new(format!(
-                                                                    "ðŸ’¬ {}",
+                                                                    "💬 {}",
                                                                     clip.comment_count
                                                                 ))
                                                                 .size(11.5)
@@ -468,7 +475,7 @@ pub fn draw_auth_gate(app: &mut LiteClipApp, ui: &mut Ui) {
                     RichText::new(if app.auth_register_mode {
                         "Create your LiteClip Account"
                     } else {
-                        "Sign in to Squads, Chat & Voice"
+                        "Sign in to LiteClip"
                     })
                     .size(19.0)
                     .strong()
@@ -476,47 +483,74 @@ pub fn draw_auth_gate(app: &mut LiteClipApp, ui: &mut Ui) {
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Hosted privately on your Mac mini server")
+                    RichText::new("Add friends by username, share clips & albums, and talk in voice.")
                         .size(12.5)
                         .color(theme.text3),
                 );
-                ui.add_space(12.0);
+                ui.add_space(8.0);
 
-                // Server URL + live status
+                // Clean connection status dot (no scary server setup needed!)
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Server:").size(12.0).color(theme.text2));
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut app.cfg.server_url)
-                            .desired_width(245.0),
-                    );
-                    if r.changed() {
-                        app.settings_draft.server_url = app.cfg.server_url.clone();
-                        app.client.set_base_url(app.cfg.server_url.clone());
-                    }
-                    if ui.add(subtle_button(&theme, "Ping")).clicked() {
-                        app.check_server_health();
-                    }
-                });
-                if let Some(ref health) = app.server_health {
-                    match health {
-                        Ok(h) => {
+                    match &app.server_health {
+                        Some(Ok(h)) => {
                             ui.label(
                                 RichText::new(format!(
-                                    "â— Connected Â· LiteClip Server v{} (UDP :{}, {} clips)",
-                                    h.version, h.udp_voice_port, h.total_clips
+                                    "● LiteClip Server online (v{})",
+                                    h.version
                                 ))
                                 .size(11.5)
                                 .color(theme.green),
                             );
                         }
-                        Err(e) => {
+                        Some(Err(_)) => {
                             ui.label(
-                                RichText::new(format!("â— Offline: {e}"))
+                                RichText::new("● Server unreachable")
                                     .size(11.5)
                                     .color(theme.red),
                             );
+                            if ui.add(subtle_button(&theme, "Retry")).clicked() {
+                                app.check_server_health();
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("● Connecting to LiteClip Server...")
+                                    .size(11.5)
+                                    .color(theme.amber),
+                            );
                         }
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let adv_lbl = if app.auth_show_advanced_server {
+                            "Hide server"
+                        } else {
+                            "Custom server"
+                        };
+                        if ui
+                            .add(egui::Button::new(RichText::new(adv_lbl).size(11.0).color(theme.text3)).frame(false))
+                            .clicked()
+                        {
+                            app.auth_show_advanced_server = !app.auth_show_advanced_server;
+                        }
+                    });
+                });
+
+                if app.auth_show_advanced_server {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("URL:").size(12.0).color(theme.text2));
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut app.cfg.server_url)
+                                .desired_width(245.0),
+                        );
+                        if r.changed() {
+                            app.settings_draft.server_url = app.cfg.server_url.clone();
+                            app.client.set_base_url(app.cfg.server_url.clone());
+                        }
+                        if ui.add(subtle_button(&theme, "Ping")).clicked() {
+                            app.check_server_health();
+                        }
+                    });
                 }
 
                 ui.add_space(12.0);
@@ -546,7 +580,7 @@ pub fn draw_auth_gate(app: &mut LiteClipApp, ui: &mut Ui) {
                 let pw = ui.add(
                     egui::TextEdit::singleline(&mut app.auth_password)
                         .password(true)
-                        .hint_text("â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢")
+                        .hint_text("••••••••")
                         .desired_width(f32::INFINITY),
                 );
                 let enter = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -687,6 +721,88 @@ fn draw_squad_modals(app: &mut LiteClipApp, ctx: &egui::Context) {
         app.create_album_open = open;
         if submit {
             app.create_album();
+        }
+    }
+
+    if app.invite_member_open {
+        let mut open = true;
+        let mut add_username: Option<String> = None;
+        let active_sid = app.active_squad_id.clone();
+        let existing_ids: std::collections::HashSet<String> = active_sid
+            .as_ref()
+            .and_then(|sid| app.squad_details.get(sid))
+            .map(|d| d.members.iter().map(|m| m.user.id.clone()).collect())
+            .unwrap_or_default();
+        let invitable_friends: Vec<_> = app
+            .friends
+            .iter()
+            .filter(|f| {
+                f.status == liteclip_protocol::FriendStatus::Accepted
+                    && !existing_ids.contains(&f.user.id)
+            })
+            .cloned()
+            .collect();
+
+        egui::Window::new("Add Friend to Squad")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size([380.0, 280.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Add by Username");
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut app.invite_member_username)
+                            .hint_text("friend_username")
+                            .desired_width(250.0),
+                    );
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.add(primary_button(&theme, "Add")).clicked() || enter)
+                        && !app.invite_member_username.trim().is_empty()
+                    {
+                        add_username = Some(app.invite_member_username.trim().to_string());
+                    }
+                });
+
+                if !invitable_friends.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Or pick a Friend:")
+                            .size(12.0)
+                            .color(theme.text3),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                        for f in &invitable_friends {
+                            ui.horizontal(|ui| {
+                                paint_avatar(
+                                    ui,
+                                    &f.user.display_name,
+                                    &f.user.avatar_color,
+                                    11.0,
+                                    f.user.online,
+                                );
+                                ui.label(format!("{} (@{})", f.user.display_name, f.user.username));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.add(primary_button(&theme, "+ Add")).clicked() {
+                                            add_username = Some(f.user.username.clone());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+                }
+            });
+        app.invite_member_open = open;
+        if let (Some(sid), Some(uname)) = (active_sid, add_username) {
+            app.invite_member_username.clear();
+            app.invite_member_open = false;
+            app.add_member_to_squad(sid, uname);
         }
     }
 }
@@ -917,7 +1033,7 @@ pub fn draw_squad_clip_viewer_modal(app: &mut LiteClipApp, ctx: &egui::Context) 
             let mut pos = app.squad_player.position_secs().clamp(0.0, dur);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let lbl = if app.squad_player.is_playing() { "â¸" } else { "â–¶" };
+                let lbl = if app.squad_player.is_playing() { "⏸" } else { "▶" };
                 if ui.add(subtle_button(&theme, lbl)).clicked() {
                     app.squad_player.toggle_play();
                 }

@@ -49,7 +49,7 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
     // Top bar
     if !app.fullscreen_player {
         ui.horizontal(|ui| {
-            if ui.add(subtle_button(&theme, "â† Back")).clicked() {
+            if ui.add(subtle_button(&theme, "← Back")).clicked() {
                 close_now = true;
             }
             ui.add_space(6.0);
@@ -85,7 +85,7 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                 }
                 title_resp.on_hover_text("Click to rename clip");
 
-                let star = if entry.favorite { "â˜…" } else { "â˜†" };
+                let star = if entry.favorite { "★" } else { "☆" };
                 let col = if entry.favorite { theme.gold } else { theme.text3 };
                 if ui
                     .add(egui::Button::new(RichText::new(star).size(17.0).color(col)).frame(false))
@@ -139,7 +139,7 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                 info_parts.push(g.clone());
             }
             ui.label(
-                RichText::new(info_parts.join(" Â· "))
+                RichText::new(info_parts.join(" · "))
                     .size(11.5)
                     .color(theme.text3),
             );
@@ -148,7 +148,7 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(format!("ðŸ”— {link}"))
+                            RichText::new(format!("🔗 {link}"))
                                 .size(11.5)
                                 .color(theme.accent),
                         )
@@ -214,7 +214,7 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
     }
 
     ui.horizontal(|ui| {
-        let play_lbl = if app.player.is_playing() { "â¸ Pause" } else { "â–¶ Play" };
+        let play_lbl = if app.player.is_playing() { "⏸ Pause" } else { "▶ Play" };
         if ui.add(subtle_button(&theme, play_lbl)).clicked() {
             app.player.toggle_play();
         }
@@ -235,7 +235,7 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
             app.player.seek(pos);
         }
 
-        ui.label(RichText::new("ðŸ”Š").size(13.0));
+        ui.label(RichText::new("🔊").size(13.0));
         ui.spacing_mut().slider_width = 75.0;
         if ui
             .add(egui::Slider::new(&mut app.master_volume, 0.0..=1.0).show_value(false))
@@ -266,7 +266,7 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                         );
                         ui.label(
                             RichText::new(format!(
-                                "Selection: {} â€“ {} ({})",
+                                "Selection: {} – {} ({})",
                                 format_duration_precise(app.trim_start),
                                 format_duration_precise(app.trim_end),
                                 format_duration_precise((app.trim_end - app.trim_start).max(0.0))
@@ -493,7 +493,7 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                                                     );
                                                 });
                                                 ui.horizontal(|ui| {
-                                                    let ml = if muted { "ðŸ”‡" } else { "ðŸ”Š" };
+                                                    let ml = if muted { "🔇" } else { "🔊" };
                                                     if ui
                                                         .add(subtle_button(&theme, ml))
                                                         .clicked()

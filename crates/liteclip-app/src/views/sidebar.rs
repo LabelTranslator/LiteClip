@@ -17,13 +17,23 @@ pub fn draw_sidebar(app: &mut LiteClipApp, ui: &mut Ui) {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.label(RichText::new("LiteClip").size(16.0).strong().color(theme.text));
-            ui.label(RichText::new("Rust Â· Native").size(10.5).color(theme.text3));
+            ui.label(RichText::new("Rust · Native").size(10.5).color(theme.text3));
         });
     });
     ui.add_space(14.0);
 
     // Primary navigation
     let fav_count = app.clips.iter().filter(|c| c.favorite).count();
+    let incoming_reqs = app
+        .friends
+        .iter()
+        .filter(|f| f.status == liteclip_protocol::FriendStatus::PendingIncoming)
+        .count();
+    let online_friends = app
+        .friends
+        .iter()
+        .filter(|f| f.status == liteclip_protocol::FriendStatus::Accepted && f.user.online)
+        .count();
     let voice_status = app.voice.status();
     let total_voice_peers: usize = app
         .voice_rooms
@@ -37,6 +47,17 @@ pub fn draw_sidebar(app: &mut LiteClipApp, ui: &mut Ui) {
             NavTab::Favorites,
             "Favorites",
             (fav_count > 0).then(|| fav_count.to_string()),
+        ),
+        (
+            NavTab::Friends,
+            "Friends",
+            if incoming_reqs > 0 {
+                Some(format!("{incoming_reqs} NEW"))
+            } else if online_friends > 0 {
+                Some(format!("{online_friends} online"))
+            } else {
+                None
+            },
         ),
         (
             NavTab::Squads,
@@ -83,8 +104,21 @@ pub fn draw_sidebar(app: &mut LiteClipApp, ui: &mut Ui) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(ref b) = badge {
                             let is_live = b == "LIVE";
-                            let bg = if is_live { theme.green } else { theme.surface3 };
-                            let fg = if is_live { Color32::from_rgb(12, 16, 14) } else { theme.text2 };
+                            let is_new = b.ends_with("NEW");
+                            let bg = if is_live {
+                                theme.green
+                            } else if is_new {
+                                theme.accent
+                            } else {
+                                theme.surface3
+                            };
+                            let fg = if is_live {
+                                Color32::from_rgb(12, 16, 14)
+                            } else if is_new {
+                                theme.on_accent
+                            } else {
+                                theme.text2
+                            };
                             egui::Frame::NONE
                                 .fill(bg)
                                 .corner_radius(CornerRadius::same(10))
@@ -122,7 +156,11 @@ pub fn draw_sidebar(app: &mut LiteClipApp, ui: &mut Ui) {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(RichText::new(&me.display_name).size(12.5).strong().color(theme.text));
                         let dot_color = if app.ws_connected { theme.green } else { theme.amber };
-                        let st = if app.ws_connected { "Online Â· Mac mini" } else { "Connecting..." };
+                        let st = if app.ws_connected {
+                            format!("@{} · Online", me.username)
+                        } else {
+                            "Connecting...".into()
+                        };
                         ui.label(RichText::new(st).size(10.5).color(dot_color));
                     });
                 });
@@ -140,7 +178,7 @@ pub fn draw_sidebar(app: &mut LiteClipApp, ui: &mut Ui) {
                 .encoder_vendor(&app.cfg)
                 .unwrap_or("GPU");
             ui.label(
-                RichText::new(format!("{enc_label} Â· {:.0} MB RAM", app.ram_mb))
+                RichText::new(format!("{enc_label} · {:.0} MB RAM", app.ram_mb))
                     .size(11.0)
                     .color(theme.text3),
             );
@@ -261,12 +299,13 @@ pub fn draw_sidebar(app: &mut LiteClipApp, ui: &mut Ui) {
                     });
                     let mode_txt = match voice_status.transport {
                         VoiceTransportMode::Udp => match voice_status.ping_ms {
-                            Some(ms) => format!("UDP Â· {ms} ms Â· {} peer(s)", voice_status.peers.len()),
-                            None => format!("UDP Â· {} peer(s)", voice_status.peers.len()),
+                            Some(ms) => format!("UDP · {ms} ms · {} peer(s)", voice_status.peers.len()),
+                            None => format!("UDP · {} peer(s)", voice_status.peers.len()),
                         },
-                        VoiceTransportMode::WebSocket => {
-                            format!("WS Relay Â· {} peer(s)", voice_status.peers.len())
-                        }
+                        VoiceTransportMode::WebSocket => match voice_status.ping_ms {
+                            Some(ms) => format!("Cloud Voice · {ms} ms · {} peer(s)", voice_status.peers.len()),
+                            None => format!("Cloud Voice · {} peer(s)", voice_status.peers.len()),
+                        },
                         VoiceTransportMode::Connecting => "Connecting voice...".into(),
                     };
                     ui.label(RichText::new(mode_txt).size(11.0).color(theme.text2));

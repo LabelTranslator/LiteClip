@@ -6,8 +6,8 @@ use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chrono::Utc;
 use liteclip_protocol::{
-    Album, Channel, ChannelKind, ChatMessage, ClipComment, DmConversation, MessageAttachment,
-    ReactionSummary, Squad, SquadClip, SquadMember, UserPublic,
+    Album, Channel, ChannelKind, ChatMessage, ClipComment, DmConversation, FriendEntry,
+    FriendStatus, MessageAttachment, ReactionSummary, Squad, SquadClip, SquadMember, UserPublic,
 };
 use parking_lot::Mutex;
 use rand::{Rng, RngCore};
@@ -313,6 +313,17 @@ impl Database {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_messages_channel_created ON messages(channel_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS friendships (
+                user_a TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                user_b TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                status TEXT NOT NULL,
+                requested_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (user_a, user_b)
+            );
+            CREATE INDEX IF NOT EXISTS idx_friendships_a ON friendships(user_a);
+            CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships(user_b);
             ",
         )
         .context("failed to initialize sqlite schema")?;
@@ -828,7 +839,7 @@ impl Database {
         }
     }
 
-    /// All distinct user IDs that share at least one squad or DM with `user_id` (excluding `user_id`).
+    /// All distinct user IDs that share a squad, DM, or friendship with `user_id` (excluding `user_id`).
     pub fn get_presence_peers(&self, user_id: &str) -> DbResult<Vec<String>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -842,6 +853,10 @@ impl Database {
                 FROM dm_participants dp1
                 JOIN dm_participants dp2 ON dp1.channel_id = dp2.channel_id
                 WHERE dp1.user_id = ?1
+                UNION
+                SELECT CASE WHEN user_a = ?1 THEN user_b ELSE user_a END AS peer_id
+                FROM friendships
+                WHERE (user_a = ?1 OR user_b = ?1)
              ) WHERE peer_id != ?1",
         )?;
         let ids = stmt
@@ -1521,6 +1536,283 @@ impl Database {
             last_message_at: last.map(|(_, ts)| ts),
         })
     }
+
+    // ---- Users Search, Friends & Direct Username Squad Invites ----
+
+    pub fn search_users(&self, exclude_user_id: &str, query: &str) -> DbResult<Vec<UserPublic>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let prefix = format!("{escaped}%");
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, username, display_name, password_hash, avatar_color, created_at
+             FROM users
+             WHERE id != ?1
+               AND (username LIKE ?2 ESCAPE '\\' COLLATE NOCASE
+                    OR display_name LIKE ?2 ESCAPE '\\' COLLATE NOCASE)
+             ORDER BY
+               CASE WHEN username = ?3 COLLATE NOCASE THEN 0
+                    WHEN username LIKE ?4 ESCAPE '\\' COLLATE NOCASE THEN 1
+                    ELSE 2 END,
+               username ASC
+             LIMIT 15",
+        )?;
+        let rows = stmt
+            .query_map(params![exclude_user_id, pattern, q, prefix], row_to_user)?
+            .collect::<std::result::Result<Vec<UserRow>, _>>()?;
+        Ok(rows.into_iter().map(|u| u.into_public(false)).collect())
+    }
+
+    pub fn list_friends(&self, user_id: &str) -> DbResult<Vec<FriendEntry>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.username, u.display_name, u.password_hash, u.avatar_color, u.created_at,
+                    f.status, f.requested_by, f.created_at
+             FROM friendships f
+             JOIN users u ON u.id = CASE WHEN f.user_a = ?1 THEN f.user_b ELSE f.user_a END
+             WHERE f.user_a = ?1 OR f.user_b = ?1
+             ORDER BY
+               CASE WHEN f.status = 'pending' AND f.requested_by != ?1 THEN 0
+                    WHEN f.status = 'accepted' THEN 1
+                    ELSE 2 END,
+               u.display_name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                let user = row_to_user(r)?.into_public(false);
+                let status_str: String = r.get(6)?;
+                let requested_by: String = r.get(7)?;
+                let since: i64 = r.get(8)?;
+                let status = if status_str == "accepted" {
+                    FriendStatus::Accepted
+                } else if requested_by == user_id {
+                    FriendStatus::PendingOutgoing
+                } else {
+                    FriendStatus::PendingIncoming
+                };
+                Ok(FriendEntry {
+                    user,
+                    status,
+                    since,
+                })
+            })?
+            .collect::<std::result::Result<Vec<FriendEntry>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Sends a friend request by username. If the target already sent a pending request,
+    /// accepts it automatically! Returns `(entry_for_requester, entry_for_target, target_user_id)`.
+    pub fn send_friend_request(
+        &self,
+        requester_id: &str,
+        target_username: &str,
+    ) -> DbResult<(FriendEntry, FriendEntry, String)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let requester = tx
+            .query_row(
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                 FROM users WHERE id = ?1",
+                params![requester_id],
+                row_to_user,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("User not found"))?;
+
+        let target = tx
+            .query_row(
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                 FROM users WHERE username = ?1 COLLATE NOCASE",
+                params![target_username.trim()],
+                row_to_user,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("No user found with that username"))?;
+
+        if target.id == requester.id {
+            return Err(DbError::BadRequest("You cannot add yourself as a friend".into()));
+        }
+
+        let (a, b) = canonical_pair(&requester.id, &target.id);
+        let existing: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT status, requested_by, created_at FROM friendships
+                 WHERE user_a = ?1 AND user_b = ?2",
+                params![a, b],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let now = now_ms();
+        let (req_status, tgt_status, since) = match existing {
+            Some((st, _, ts)) if st == "accepted" => {
+                (FriendStatus::Accepted, FriendStatus::Accepted, ts)
+            }
+            Some((_, req_by, ts)) if req_by == requester.id => {
+                (FriendStatus::PendingOutgoing, FriendStatus::PendingIncoming, ts)
+            }
+            Some((_, _, _)) => {
+                // Mutual request: auto-accept!
+                tx.execute(
+                    "UPDATE friendships SET status = 'accepted', created_at = ?3
+                     WHERE user_a = ?1 AND user_b = ?2",
+                    params![a, b, now],
+                )?;
+                (FriendStatus::Accepted, FriendStatus::Accepted, now)
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO friendships (user_a, user_b, status, requested_by, created_at)
+                     VALUES (?1, ?2, 'pending', ?3, ?4)",
+                    params![a, b, requester.id, now],
+                )?;
+                (FriendStatus::PendingOutgoing, FriendStatus::PendingIncoming, now)
+            }
+        };
+
+        tx.commit()?;
+
+        let target_id = target.id.clone();
+        let for_requester = FriendEntry {
+            user: target.into_public(false),
+            status: req_status,
+            since,
+        };
+        let for_target = FriendEntry {
+            user: requester.into_public(false),
+            status: tgt_status,
+            since,
+        };
+        Ok((for_requester, for_target, target_id))
+    }
+
+    pub fn accept_friend_request(
+        &self,
+        accepter_id: &str,
+        peer_user_id: &str,
+    ) -> DbResult<(FriendEntry, FriendEntry)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let (a, b) = canonical_pair(accepter_id, peer_user_id);
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT status, requested_by FROM friendships WHERE user_a = ?1 AND user_b = ?2",
+                params![a, b],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((status, requested_by)) = row else {
+            return Err(DbError::NotFound("Friend request not found"));
+        };
+        if status == "pending" && requested_by == accepter_id {
+            return Err(DbError::BadRequest(
+                "Waiting for the other user to accept your request".into(),
+            ));
+        }
+
+        let now = now_ms();
+        tx.execute(
+            "UPDATE friendships SET status = 'accepted', created_at = ?3
+             WHERE user_a = ?1 AND user_b = ?2",
+            params![a, b, now],
+        )?;
+
+        let accepter = tx
+            .query_row(
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                 FROM users WHERE id = ?1",
+                params![accepter_id],
+                row_to_user,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("User not found"))?;
+        let peer = tx
+            .query_row(
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                 FROM users WHERE id = ?1",
+                params![peer_user_id],
+                row_to_user,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("User not found"))?;
+
+        tx.commit()?;
+
+        let for_accepter = FriendEntry {
+            user: peer.into_public(false),
+            status: FriendStatus::Accepted,
+            since: now,
+        };
+        let for_peer = FriendEntry {
+            user: accepter.into_public(false),
+            status: FriendStatus::Accepted,
+            since: now,
+        };
+        Ok((for_accepter, for_peer))
+    }
+
+    pub fn remove_friend(&self, user_id: &str, peer_user_id: &str) -> DbResult<bool> {
+        let conn = self.conn.lock();
+        let (a, b) = canonical_pair(user_id, peer_user_id);
+        let deleted = conn.execute(
+            "DELETE FROM friendships WHERE user_a = ?1 AND user_b = ?2",
+            params![a, b],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Directly adds a user by username to a squad (any current squad member can invite friends).
+    pub fn add_squad_member_by_username(
+        &self,
+        squad_id: &str,
+        inviter_id: &str,
+        target_username: &str,
+    ) -> DbResult<(Squad, UserRow, bool)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let inviter_in: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM squad_members WHERE squad_id = ?1 AND user_id = ?2)",
+            params![squad_id, inviter_id],
+            |r| r.get(0),
+        )?;
+        if !inviter_in {
+            return Err(DbError::Forbidden("Not a member of this squad"));
+        }
+
+        let target = tx
+            .query_row(
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                 FROM users WHERE username = ?1 COLLATE NOCASE",
+                params![target_username.trim()],
+                row_to_user,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("No user found with that username"))?;
+
+        let now = now_ms();
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO squad_members (squad_id, user_id, role, joined_at)
+             VALUES (?1, ?2, 'member', ?3)",
+            params![squad_id, target.id, now],
+        )?;
+        let squad = get_squad_with_conn(&tx, squad_id)?;
+        tx.commit()?;
+        Ok((squad, target, inserted > 0))
+    }
+}
+
+fn canonical_pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
+    if a <= b { (a, b) } else { (b, a) }
 }
 
 // ---- Internal SQL helpers ----

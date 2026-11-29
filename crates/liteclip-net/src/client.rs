@@ -7,12 +7,12 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use liteclip_protocol::{
-    Album, AuthResponse, Channel, ChatMessage, ClipComment, CreateAlbumRequest,
-    CreateChannelRequest, CreateCommentRequest, CreateDmRequest, CreateSquadRequest,
-    DmConversation, ErrorResponse, HealthResponse, JoinSquadRequest, LoginRequest,
-    MessageAttachment, ReactionSummary, RegisterRequest, SendMessageRequest, ServerEvent, Squad,
-    SquadClip, SquadDetail, ToggleReactionRequest, UpdateAlbumRequest, UpdateProfileRequest,
-    UserPublic, ClientEvent,
+    AddFriendRequest, Album, AuthResponse, Channel, ChatMessage, ClientEvent, ClipComment,
+    CreateAlbumRequest, CreateChannelRequest, CreateCommentRequest, CreateDmRequest,
+    CreateSquadRequest, DmConversation, ErrorResponse, FriendEntry, HealthResponse,
+    InviteUserToSquadRequest, JoinSquadRequest, LoginRequest, MessageAttachment, ReactionSummary,
+    RegisterRequest, SendMessageRequest, ServerEvent, Squad, SquadClip, SquadDetail,
+    ToggleReactionRequest, UpdateAlbumRequest, UpdateProfileRequest, UserPublic,
 };
 use parking_lot::RwLock;
 use reqwest::multipart::{Form, Part};
@@ -582,6 +582,54 @@ impl SquadClient {
             username: username.to_string(),
         };
         let req = self.request(Method::POST, "/api/dms", true).json(&body);
+        self.send_json(req).await
+    }
+
+    // ---- Friends, User Search & Direct Username Squad Invites ----
+
+    pub async fn list_friends(&self) -> Result<Vec<FriendEntry>> {
+        let req = self.request(Method::GET, "/api/friends", true);
+        self.send_json(req).await
+    }
+
+    pub async fn send_friend_request(&self, username: &str) -> Result<FriendEntry> {
+        let body = AddFriendRequest {
+            username: username.to_string(),
+        };
+        let req = self
+            .request(Method::POST, "/api/friends/request", true)
+            .json(&body);
+        self.send_json(req).await
+    }
+
+    pub async fn accept_friend(&self, user_id: &str) -> Result<FriendEntry> {
+        let req = self.request(Method::POST, &format!("/api/friends/{user_id}/accept"), true);
+        self.send_json(req).await
+    }
+
+    pub async fn remove_friend(&self, user_id: &str) -> Result<()> {
+        let req = self.request(Method::DELETE, &format!("/api/friends/{user_id}"), true);
+        self.send_empty(req).await
+    }
+
+    pub async fn search_users(&self, query: &str) -> Result<Vec<UserPublic>> {
+        let req = self
+            .request(Method::GET, "/api/users/search", true)
+            .query(&[("q", query)]);
+        self.send_json(req).await
+    }
+
+    pub async fn add_squad_member_by_username(
+        &self,
+        squad_id: &str,
+        username: &str,
+    ) -> Result<SquadDetail> {
+        let body = InviteUserToSquadRequest {
+            username: username.to_string(),
+        };
+        let req = self
+            .request(Method::POST, &format!("/api/squads/{squad_id}/members"), true)
+            .json(&body);
         self.send_json(req).await
     }
 

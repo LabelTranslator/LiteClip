@@ -129,7 +129,7 @@ pub fn draw_settings_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut U
                         );
                         ui.selectable_value(&mut hk.full, false, "720p");
                         ui.selectable_value(&mut hk.full, true, "Full res");
-                        if count > 1 && ui.add(danger_button(&theme, "Ã—")).clicked() {
+                        if count > 1 && ui.add(danger_button(&theme, "×")).clicked() {
                             remove_idx = Some(i);
                         }
                     });
@@ -204,7 +204,7 @@ pub fn draw_settings_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut U
             card_frame(&theme).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("Mac mini Squad Server & Voice")
+                    RichText::new("LiteClip Server & Voice")
                         .size(15.0)
                         .strong(),
                 );
@@ -216,7 +216,14 @@ pub fn draw_settings_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut U
                         egui::TextEdit::singleline(&mut app.settings_draft.server_url)
                             .desired_width(290.0),
                     );
-                    if ui.add(subtle_button(&theme, "Test Connection")).clicked() {
+                    if ui.add(subtle_button(&theme, "Test")).clicked() {
+                        app.client
+                            .set_base_url(app.settings_draft.server_url.clone());
+                        app.check_server_health();
+                    }
+                    if ui.add(subtle_button(&theme, "Reset Default")).clicked() {
+                        app.settings_draft.server_url =
+                            liteclip_protocol::DEFAULT_SERVER_URL.to_string();
                         app.client
                             .set_base_url(app.settings_draft.server_url.clone());
                         app.check_server_health();
@@ -227,7 +234,7 @@ pub fn draw_settings_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut U
                         Ok(h) => {
                             ui.label(
                                 RichText::new(format!(
-                                    "â— Reachable: v{} Â· UDP voice :{} Â· {} clips stored",
+                                    "● Reachable: v{} · UDP voice :{} · {} clips stored",
                                     h.version, h.udp_voice_port, h.total_clips
                                 ))
                                 .size(11.5)
@@ -236,7 +243,7 @@ pub fn draw_settings_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut U
                         }
                         Err(e) => {
                             ui.label(
-                                RichText::new(format!("â— Unreachable: {e}"))
+                                RichText::new(format!("● Unreachable: {e}"))
                                     .size(11.5)
                                     .color(theme.red),
                             );
@@ -397,7 +404,7 @@ pub fn draw_settings_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut U
                     .unwrap_or("Auto-detecting");
                 ui.label(
                     RichText::new(format!(
-                        "LiteClip v2.0.0 (Rust Native) Â· GPU Encoder: {enc} Â· Windows Build {} Â· Process RAM: {:.1} MB",
+                        "LiteClip v2.0.0 (Rust Native) · GPU Encoder: {enc} · Windows Build {} · Process RAM: {:.1} MB",
                         win32::windows_build(),
                         app.ram_mb
                     ))

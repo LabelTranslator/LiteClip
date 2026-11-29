@@ -1495,3 +1495,180 @@ async fn test_5_realtime_ws_chat_presence_and_voice_udp_ws_bridge() {
     let _ = bob_ws.close(None).await;
     h.server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_6_friends_search_username_squad_invite_and_dm_call() {
+    let h = TestHarness::start().await;
+    let alice = h.register("alice_f", "pass1234", Some("Alice")).await;
+    let bob = h.register("bob_f", "pass1234", Some("Bob")).await;
+
+    // 1. User search by prefix
+    let found: Vec<UserPublic> = h
+        .client
+        .get(format!("{}/api/users/search?q=bob", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].username, "bob_f");
+
+    // Connect both WebSockets so real-time friend & squad events are verified
+    let (mut alice_ws, _) = connect_async(format!("{}?token={}", h.ws_url, alice.token))
+        .await
+        .unwrap();
+    let (mut bob_ws, _) = connect_async(format!("{}?token={}", h.ws_url, bob.token))
+        .await
+        .unwrap();
+    let _ = recv_ws_event(&mut alice_ws).await; // Authenticated
+    let _ = recv_ws_event(&mut alice_ws).await; // VoiceStateSnapshot
+    let _ = recv_ws_event(&mut bob_ws).await; // Authenticated
+    let _ = recv_ws_event(&mut bob_ws).await; // VoiceStateSnapshot
+
+    // 2. Alice sends friend request to Bob by username -> Bob receives live FriendUpdated(PendingIncoming)
+    let req_entry: liteclip_protocol::FriendEntry = h
+        .client
+        .post(format!("{}/api/friends/request", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&liteclip_protocol::AddFriendRequest {
+            username: "bob_f".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(req_entry.status, liteclip_protocol::FriendStatus::PendingOutgoing);
+
+    recv_ws_matching(&mut bob_ws, |ev| match ev {
+        ServerEvent::FriendUpdated { entry }
+            if entry.user.id == alice.user.id
+                && entry.status == liteclip_protocol::FriendStatus::PendingIncoming =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // 3. Bob accepts friend request -> Alice receives live FriendUpdated(Accepted)
+    let acc: liteclip_protocol::FriendEntry = h
+        .client
+        .post(format!("{}/api/friends/{}/accept", h.base_url, alice.user.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&bob.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acc.status, liteclip_protocol::FriendStatus::Accepted);
+
+    recv_ws_matching(&mut alice_ws, |ev| match ev {
+        ServerEvent::FriendUpdated { entry }
+            if entry.user.id == bob.user.id
+                && entry.status == liteclip_protocol::FriendStatus::Accepted =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // 4. Alice creates a Squad and adds Bob directly by username (no invite code needed!)
+    let squad: SquadDetail = h
+        .client
+        .post(format!("{}/api/squads", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&CreateSquadRequest {
+            name: "Direct Invite Squad".into(),
+            icon_color: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let updated: SquadDetail = h
+        .client
+        .post(format!("{}/api/squads/{}/members", h.base_url, squad.squad.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&liteclip_protocol::InviteUserToSquadRequest {
+            username: "bob_f".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated.members.len(), 2);
+
+    recv_ws_matching(&mut bob_ws, |ev| match ev {
+        ServerEvent::SquadInvited { squad: sq, .. } if sq.id == squad.squad.id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 5. Direct 1-on-1 DM Voice Call (without needing a Squad!)
+    let dm: DmConversation = h
+        .client
+        .post(format!("{}/api/dms", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&CreateDmRequest {
+            username: "bob_f".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    send_ws_event(
+        &mut alice_ws,
+        &ClientEvent::JoinVoice {
+            channel_id: dm.channel_id.clone(),
+            muted: false,
+            deafened: false,
+        },
+    )
+    .await;
+    recv_ws_matching(&mut alice_ws, |ev| match ev {
+        ServerEvent::VoiceJoined { channel_id, .. } if channel_id == dm.channel_id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 6. Remove friend cleanly
+    let del_resp = h
+        .client
+        .delete(format!("{}/api/friends/{}", h.base_url, bob.user.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    let friends_after: Vec<liteclip_protocol::FriendEntry> = h
+        .client
+        .get(format!("{}/api/friends", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(friends_after.is_empty());
+
+    let _ = alice_ws.close(None).await;
+    let _ = bob_ws.close(None).await;
+    h.server.shutdown().await;
+}

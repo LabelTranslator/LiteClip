@@ -15,9 +15,9 @@ use liteclip_net::{
 };
 use liteclip_protocol::{
     AuthResponse, ChannelKind, ChatMessage, ClientEvent, ClipComment, CreateAlbumRequest,
-    CreateChannelRequest, CreateSquadRequest, DmConversation, HealthResponse, LoginRequest,
-    ReactionSummary, RegisterRequest, SendMessageRequest, ServerEvent, Squad, SquadClip,
-    SquadDetail, UpdateProfileRequest, UserPublic, VoiceRoomState,
+    CreateChannelRequest, CreateSquadRequest, DmConversation, FriendEntry, FriendStatus,
+    HealthResponse, LoginRequest, ReactionSummary, RegisterRequest, SendMessageRequest,
+    ServerEvent, Squad, SquadClip, SquadDetail, UpdateProfileRequest, UserPublic, VoiceRoomState,
 };
 
 use crate::recorder::RecorderController;
@@ -28,6 +28,7 @@ use crate::tray::{HotkeyController, TrayController};
 pub enum NavTab {
     Clips,
     Favorites,
+    Friends,
     Squads,
     ChatVoice,
     Settings,
@@ -96,6 +97,9 @@ pub enum AppEvent {
     ClipCommentsLoaded(String, Result<Vec<ClipComment>, String>),
     ClipReactionsUpdated(String, Vec<ReactionSummary>),
     DmsLoaded(Result<Vec<DmConversation>, String>),
+    FriendsLoaded(Result<Vec<FriendEntry>, String>),
+    UserSearchLoaded(String, Result<Vec<UserPublic>, String>),
+    DmOpenedAndCall(Result<(DmConversation, bool), String>),
     ChannelMessagesLoaded(String, Result<Vec<ChatMessage>, String>),
     MessageSent(Result<ChatMessage, String>),
     WsMessage(WsIncoming),
@@ -332,6 +336,15 @@ pub struct LiteClipApp {
     pub auth_password: String,
     pub auth_busy: bool,
     pub auth_error: Option<String>,
+    pub auth_show_advanced_server: bool,
+
+    // Friends & Username Discovery
+    pub friends: Vec<FriendEntry>,
+    pub add_friend_input: String,
+    pub user_search_results: Vec<UserPublic>,
+    pub last_user_search: String,
+    pub invite_member_open: bool,
+    pub invite_member_username: String,
 
     pub squads: Vec<Squad>,
     pub active_squad_id: Option<String>,
@@ -502,6 +515,13 @@ impl LiteClipApp {
             auth_password: String::new(),
             auth_busy: false,
             auth_error: None,
+            auth_show_advanced_server: false,
+            friends: Vec::new(),
+            add_friend_input: String::new(),
+            user_search_results: Vec::new(),
+            last_user_search: String::new(),
+            invite_member_open: false,
+            invite_member_username: String::new(),
             squads: Vec::new(),
             active_squad_id: None,
             squad_details: HashMap::new(),
@@ -788,6 +808,8 @@ impl LiteClipApp {
         self.squad_details.clear();
         self.squad_clips.clear();
         self.dms.clear();
+        self.friends.clear();
+        self.user_search_results.clear();
         self.messages_by_channel.clear();
         self.voice_rooms.clear();
         self.active_squad_id = None;
@@ -853,6 +875,129 @@ impl LiteClipApp {
             let _ = tx.send(AppEvent::SquadsLoaded(squads));
             let dms = client.list_dms().await.map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::DmsLoaded(dms));
+            let friends = client.list_friends().await.map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::FriendsLoaded(friends));
+        });
+    }
+
+    pub fn reload_friends(&self) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let friends = client.list_friends().await.map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::FriendsLoaded(friends));
+        });
+    }
+
+    pub fn search_users(&self, query: String) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = client.search_users(&query).await.map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::UserSearchLoaded(query, res));
+        });
+    }
+
+    pub fn send_friend_request(&self, username: String) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match client.send_friend_request(&username).await {
+                Ok(entry) => {
+                    let msg = if entry.status == FriendStatus::Accepted {
+                        format!("You and {} are now friends!", entry.user.display_name)
+                    } else {
+                        format!("Friend request sent to @{}!", entry.user.username)
+                    };
+                    let _ = tx.send(AppEvent::Toast(msg, ToastKind::Success));
+                    if let Ok(list) = client.list_friends().await {
+                        let _ = tx.send(AppEvent::FriendsLoaded(Ok(list)));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Toast(e.to_string(), ToastKind::Error));
+                }
+            }
+        });
+    }
+
+    pub fn accept_friend(&self, user_id: String) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match client.accept_friend(&user_id).await {
+                Ok(entry) => {
+                    let _ = tx.send(AppEvent::Toast(
+                        format!("Added {} as a friend!", entry.user.display_name),
+                        ToastKind::Success,
+                    ));
+                    if let Ok(list) = client.list_friends().await {
+                        let _ = tx.send(AppEvent::FriendsLoaded(Ok(list)));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Toast(e.to_string(), ToastKind::Error));
+                }
+            }
+        });
+    }
+
+    pub fn remove_friend(&self, user_id: String) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match client.remove_friend(&user_id).await {
+                Ok(()) => {
+                    let _ = tx.send(AppEvent::Toast("Updated friends list".into(), ToastKind::Info));
+                    if let Ok(list) = client.list_friends().await {
+                        let _ = tx.send(AppEvent::FriendsLoaded(Ok(list)));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Toast(e.to_string(), ToastKind::Error));
+                }
+            }
+        });
+    }
+
+    pub fn open_dm_with_friend(&self, username: String, start_voice_call: bool) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match client.create_dm(&username).await {
+                Ok(dm) => {
+                    if let Ok(dms) = client.list_dms().await {
+                        let _ = tx.send(AppEvent::DmsLoaded(Ok(dms)));
+                    }
+                    let _ = tx.send(AppEvent::DmOpenedAndCall(Ok((dm, start_voice_call))));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::DmOpenedAndCall(Err(e.to_string())));
+                }
+            }
+        });
+    }
+
+    pub fn add_member_to_squad(&self, squad_id: String, username: String) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match client
+                .add_squad_member_by_username(&squad_id, &username)
+                .await
+            {
+                Ok(detail) => {
+                    let sname = detail.squad.name.clone();
+                    let _ = tx.send(AppEvent::SquadDetailLoaded(Ok(detail)));
+                    let _ = tx.send(AppEvent::Toast(
+                        format!("Added @{username} to {sname}!"),
+                        ToastKind::Success,
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Toast(e.to_string(), ToastKind::Error));
+                }
+            }
         });
     }
 
@@ -1579,6 +1724,30 @@ impl LiteClipApp {
                     self.dms = dms;
                 }
             }
+            AppEvent::FriendsLoaded(res) => {
+                if let Ok(friends) = res {
+                    self.friends = friends;
+                }
+            }
+            AppEvent::UserSearchLoaded(q, res) => {
+                if q == self.last_user_search
+                    && let Ok(users) = res
+                {
+                    self.user_search_results = users;
+                }
+            }
+            AppEvent::DmOpenedAndCall(res) => match res {
+                Ok((dm, start_call)) => {
+                    self.nav = NavTab::ChatVoice;
+                    let peer_name = dm.peer.display_name.clone();
+                    let cid = dm.channel_id.clone();
+                    self.select_channel(cid.clone(), true);
+                    if start_call {
+                        self.join_voice_channel(cid, format!("Call · {peer_name}"));
+                    }
+                }
+                Err(e) => self.push_toast(e, ToastKind::Error),
+            },
             AppEvent::ChannelMessagesLoaded(cid, res) => {
                 if let Ok(msgs) = res {
                     self.messages_by_channel.insert(cid, msgs);
@@ -1655,6 +1824,52 @@ impl LiteClipApp {
                             dm.peer.online = online;
                         }
                     }
+                    for f in &mut self.friends {
+                        if f.user.id == user_id {
+                            f.user.online = online;
+                        }
+                    }
+                }
+                ServerEvent::FriendUpdated { entry } => {
+                    if entry.status == FriendStatus::PendingIncoming {
+                        self.push_toast(
+                            format!("Friend request from @{}!", entry.user.username),
+                            ToastKind::Info,
+                        );
+                    } else if entry.status == FriendStatus::Accepted {
+                        let existed_accepted = self
+                            .friends
+                            .iter()
+                            .any(|f| f.user.id == entry.user.id && f.status == FriendStatus::Accepted);
+                        if !existed_accepted {
+                            self.push_toast(
+                                format!("You and {} are now friends!", entry.user.display_name),
+                                ToastKind::Success,
+                            );
+                        }
+                    }
+                    if let Some(existing) =
+                        self.friends.iter_mut().find(|f| f.user.id == entry.user.id)
+                    {
+                        *existing = entry;
+                    } else {
+                        self.friends.push(entry);
+                    }
+                }
+                ServerEvent::FriendRemoved { user_id } => {
+                    self.friends.retain(|f| f.user.id != user_id);
+                }
+                ServerEvent::SquadInvited { squad, invited_by } => {
+                    let sname = squad.name.clone();
+                    let sid = squad.id.clone();
+                    if !self.squads.iter().any(|s| s.id == sid) {
+                        self.squads.push(squad);
+                    }
+                    self.push_toast(
+                        format!("{invited_by} added you to Squad \"{sname}\"!"),
+                        ToastKind::Success,
+                    );
+                    self.select_squad(sid);
                 }
                 ServerEvent::VoiceJoined {
                     channel_id,

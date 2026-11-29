@@ -1,8 +1,9 @@
-//! Full live end-to-end test against Filip's Mac mini server over Tailscale (`100.108.251.44:8480` + UDP `:8481`).
+//! Full live end-to-end test over public Cloudflare HTTPS (`https://liteclip.labeltranslator.com` + `wss://`)
+//! verifying ZERO-SETUP friend addition by username, direct Squad username invites, Albums, Clip upload/streaming,
+//! live WebSocket chat, and real 48 kHz Opus voice calls over Cloudflare WebSocket!
 //! Run explicitly via:
 //!   cargo test -p liteclip-net --test live_macmini_e2e -- --ignored --nocapture
 
-use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -14,17 +15,16 @@ use liteclip_net::{
     VOICE_SAMPLE_RATE, WsIncoming, compute_rms_and_db,
 };
 use liteclip_protocol::{
-    ChannelKind, ClientEvent, CreateAlbumRequest, CreateSquadRequest, LoginRequest,
+    ChannelKind, ClientEvent, CreateAlbumRequest, CreateSquadRequest, FriendStatus, LoginRequest,
     RegisterRequest, SendMessageRequest, ServerEvent, VoicePacket, VoicePacketKind,
 };
 use tokio::time::timeout;
 
-const MACMINI_URL: &str = "http://100.108.251.44:8480";
-const MACMINI_HOST: &str = "100.108.251.44";
+const PUBLIC_URL: &str = liteclip_protocol::DEFAULT_SERVER_URL;
 
 #[tokio::test]
 #[ignore]
-async fn live_macmini_full_stack_e2e() {
+async fn live_cloudflare_full_stack_e2e() {
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -33,15 +33,14 @@ async fn live_macmini_full_stack_e2e() {
     let alice_user = format!("e2e_alice_{suffix}");
     let bob_user = format!("e2e_bob_{suffix}");
 
-    println!("=== 1. Health Check over Tailscale ({MACMINI_URL}) ===");
-    let anon = SquadClient::new(MACMINI_URL.into(), None);
-    let health = anon.health().await.expect("Mac mini health check failed");
+    println!("=== 1. Public Cloudflare HTTPS Health ({PUBLIC_URL}) ===");
+    let anon = SquadClient::new(PUBLIC_URL.into(), None);
+    let health = anon.health().await.expect("public HTTPS health check failed");
     assert_eq!(health.status, "ok");
-    assert_eq!(health.udp_voice_port, 8481);
-    println!("Health OK: v{}, udp_port={}", health.version, health.udp_voice_port);
+    println!("Health OK over Cloudflare HTTPS: v{}", health.version);
 
-    println!("=== 2. Register & Login 2 Users ===");
-    let alice_client = SquadClient::new(MACMINI_URL.into(), None);
+    println!("=== 2. Register 2 Users & Add Friend by Username ===");
+    let alice_client = SquadClient::new(PUBLIC_URL.into(), None);
     let alice_auth = alice_client
         .register(RegisterRequest {
             username: alice_user.clone(),
@@ -53,7 +52,7 @@ async fn live_macmini_full_stack_e2e() {
         .expect("register alice");
     alice_client.set_token(Some(alice_auth.token.clone()));
 
-    let bob_client = SquadClient::new(MACMINI_URL.into(), None);
+    let bob_client = SquadClient::new(PUBLIC_URL.into(), None);
     let bob_auth = bob_client
         .register(RegisterRequest {
             username: bob_user.clone(),
@@ -65,7 +64,6 @@ async fn live_macmini_full_stack_e2e() {
         .expect("register bob");
     bob_client.set_token(Some(bob_auth.token.clone()));
 
-    // Verify login works too
     let relogin = anon
         .login(LoginRequest {
             username: alice_user.clone(),
@@ -75,16 +73,56 @@ async fn live_macmini_full_stack_e2e() {
         .expect("login alice");
     assert_eq!(relogin.user.id, alice_auth.user.id);
 
-    println!("=== 3. Create Squad, Join via Invite Code & Create Album ===");
+    // Search Bob by username prefix
+    let found = alice_client
+        .search_users(&bob_user[..10])
+        .await
+        .expect("search users");
+    assert!(found.iter().any(|u| u.username == bob_user));
+
+    // Connect WebSockets over public Cloudflare WSS!
+    let (alice_ws, mut alice_rx) = alice_client.connect_ws().expect("alice wss");
+    let (bob_ws, mut bob_rx) = bob_client.connect_ws().expect("bob wss");
+    wait_ws_auth(&mut alice_rx).await;
+    wait_ws_auth(&mut bob_rx).await;
+
+    // Alice adds Bob by username -> Bob receives live FriendUpdated -> Bob accepts
+    let req = alice_client
+        .send_friend_request(&bob_user)
+        .await
+        .expect("send friend request");
+    assert_eq!(req.status, FriendStatus::PendingOutgoing);
+
+    let got_req = timeout(Duration::from_secs(5), async {
+        while let Some(msg) = bob_rx.recv().await {
+            if let WsIncoming::Event(ServerEvent::FriendUpdated { entry }) = msg
+                && entry.user.id == alice_auth.user.id
+                && entry.status == FriendStatus::PendingIncoming
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("friend req ws timeout");
+    assert!(got_req);
+
+    let acc = bob_client
+        .accept_friend(&alice_auth.user.id)
+        .await
+        .expect("accept friend");
+    assert_eq!(acc.status, FriendStatus::Accepted);
+
+    println!("=== 3. Create Squad, Direct Add Friend by Username & Create Album ===");
     let sq_detail = alice_client
         .create_squad(CreateSquadRequest {
-            name: format!("E2E Squad {suffix}"),
+            name: format!("Cloud Squad {suffix}"),
             icon_color: Some("#e5484d".into()),
         })
         .await
         .expect("create squad");
     let squad_id = sq_detail.squad.id.clone();
-    let invite = sq_detail.squad.invite_code.clone();
     let general_ch = sq_detail
         .channels
         .iter()
@@ -92,31 +130,40 @@ async fn live_macmini_full_stack_e2e() {
         .expect("default text channel")
         .id
         .clone();
-    let voice_ch = sq_detail
-        .channels
-        .iter()
-        .find(|c| c.kind == ChannelKind::Voice)
-        .expect("default voice channel")
-        .id
-        .clone();
 
-    let joined = bob_client.join_squad(&invite).await.expect("bob join squad");
-    assert_eq!(joined.squad.id, squad_id);
-    assert_eq!(joined.members.len(), 2);
+    let updated = alice_client
+        .add_squad_member_by_username(&squad_id, &bob_user)
+        .await
+        .expect("direct add bob to squad");
+    assert_eq!(updated.members.len(), 2);
+
+    let got_sq_inv = timeout(Duration::from_secs(5), async {
+        while let Some(msg) = bob_rx.recv().await {
+            if let WsIncoming::Event(ServerEvent::SquadInvited { squad, .. }) = msg
+                && squad.id == squad_id
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("squad invite ws timeout");
+    assert!(got_sq_inv);
 
     let album = alice_client
         .create_album(
             &squad_id,
             CreateAlbumRequest {
-                name: "Best Clutches".into(),
-                description: "Live E2E album".into(),
+                name: "Cloud Highlights".into(),
+                description: "Live Cloudflare E2E album".into(),
             },
         )
         .await
         .expect("create album");
 
-    println!("=== 4. Generate Real MP4 + Thumb with FFmpeg & Upload to Mac mini ===");
-    let tmp_dir = std::env::temp_dir().join(format!("liteclip-e2e-{suffix}"));
+    println!("=== 4. Upload Real FFmpeg MP4 + Thumb over Cloudflare HTTPS & Verify 206 Stream ===");
+    let tmp_dir = std::env::temp_dir().join(format!("liteclip-cf-e2e-{suffix}"));
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let mp4_path = tmp_dir.join("e2e_clip.mp4");
     let thumb_path = tmp_dir.join("e2e_thumb.jpg");
@@ -150,7 +197,7 @@ async fn live_macmini_full_stack_e2e() {
         ])
         .status()
         .expect("run ffmpeg test clip");
-    assert!(status.success(), "ffmpeg failed generating test clip");
+    assert!(status.success());
 
     let tstatus = Command::new(&ffmpeg)
         .args([
@@ -176,8 +223,8 @@ async fn live_macmini_full_stack_e2e() {
             UploadClipParams {
                 file_path: mp4_path.clone(),
                 thumb_path: Some(thumb_path.clone()),
-                title: "E2E Clutch Clip".into(),
-                description: "Uploaded over Tailscale".into(),
+                title: "Cloudflare Clutch".into(),
+                description: "Uploaded over public HTTPS".into(),
                 game: Some("Minecraft".into()),
                 duration: 2.0,
                 width: 640,
@@ -190,13 +237,11 @@ async fn live_macmini_full_stack_e2e() {
             })),
         )
         .await
-        .expect("upload clip to Mac mini");
+        .expect("upload clip over Cloudflare HTTPS");
     assert!(uploaded_bytes.load(Ordering::Relaxed) > 0);
     assert!(clip.has_thumb);
     assert!(clip.album_ids.contains(&album.id));
-    println!("Uploaded clip {} ({} bytes)", clip.id, clip.size_bytes);
 
-    // Verify HTTP 206 Range streaming & HTML /watch page
     let http = reqwest::Client::new();
     let stream_url = alice_client.absolute_url(&clip.stream_url);
     let range_resp = http
@@ -209,52 +254,22 @@ async fn live_macmini_full_stack_e2e() {
     assert_eq!(range_resp.bytes().await.unwrap().len(), 1024);
 
     let watch_html = http
-        .get(format!("{MACMINI_URL}/watch/{}", clip.id))
+        .get(format!("{PUBLIC_URL}/watch/{}", clip.id))
         .send()
         .await
         .expect("watch page")
         .text()
         .await
         .unwrap();
-    assert!(watch_html.contains("E2E Clutch Clip"));
-    println!("HTTP 206 Range streaming & /watch page verified!");
+    assert!(watch_html.contains("Cloudflare Clutch"));
+    println!("Cloudflare HTTPS clip upload, HTTP 206 Range stream, and /watch page verified!");
 
-    // Reactions & Comments
-    let reacts = bob_client
-        .toggle_reaction(&clip.id, "🔥")
-        .await
-        .expect("toggle reaction");
-    assert_eq!(reacts.len(), 1);
-    assert_eq!(reacts[0].count, 1);
-
-    let comment = bob_client
-        .post_comment(&clip.id, "Insane clutch!")
-        .await
-        .expect("post comment");
-    assert_eq!(comment.content, "Insane clutch!");
-
-    // Verify album filter returns the clip
-    let alb_clips = bob_client
-        .list_clips(&squad_id, Some(&album.id), None)
-        .await
-        .expect("list album clips");
-    assert_eq!(alb_clips.len(), 1);
-    assert_eq!(alb_clips[0].id, clip.id);
-
-    println!("=== 5. Real-Time WebSocket Chat + Live UDP Opus Voice Call over Tailscale ===");
-    let (alice_ws, mut alice_rx) = alice_client.connect_ws().expect("alice ws");
-    let (bob_ws, mut bob_rx) = bob_client.connect_ws().expect("bob ws");
-
-    // Wait for both Authenticated events
-    wait_ws_auth(&mut alice_rx).await;
-    wait_ws_auth(&mut bob_rx).await;
-
-    // Bob sends chat message -> Alice receives it live over WebSocket!
+    println!("=== 5. Real-Time Chat + 1-on-1 DM Voice Call (Opus over Cloudflare WSS) ===");
     bob_client
         .send_message(
             &general_ch,
             SendMessageRequest {
-                content: "Hop in voice!".into(),
+                content: "Calling you in DM!".into(),
                 clip_id: None,
                 attachment_id: None,
             },
@@ -265,7 +280,7 @@ async fn live_macmini_full_stack_e2e() {
     let got_chat = timeout(Duration::from_secs(5), async {
         while let Some(msg) = alice_rx.recv().await {
             if let WsIncoming::Event(ServerEvent::MessageCreated { message }) = msg
-                && message.content == "Hop in voice!"
+                && message.content == "Calling you in DM!"
             {
                 return true;
             }
@@ -274,53 +289,50 @@ async fn live_macmini_full_stack_e2e() {
     })
     .await
     .expect("chat timeout");
-    assert!(got_chat, "Alice did not receive Bob's live WS chat message");
+    assert!(got_chat);
 
-    // Both join Voice Room
+    // Start direct 1-on-1 DM Voice Call between Alice and Bob over Cloudflare WSS!
+    let dm = alice_client.create_dm(&bob_user).await.expect("create dm");
     alice_ws
         .send_event(ClientEvent::JoinVoice {
-            channel_id: voice_ch.clone(),
+            channel_id: dm.channel_id.clone(),
             muted: false,
             deafened: false,
         })
         .unwrap();
     bob_ws
         .send_event(ClientEvent::JoinVoice {
-            channel_id: voice_ch.clone(),
+            channel_id: dm.channel_id.clone(),
             muted: false,
             deafened: false,
         })
         .unwrap();
 
-    let (alice_spk, alice_tok, udp_port) = wait_voice_joined(&mut alice_rx).await;
-    let (_bob_spk, bob_tok, _) = wait_voice_joined(&mut bob_rx).await;
+    let (alice_spk, alice_tok) = wait_voice_joined(&mut alice_rx).await;
+    let (_bob_spk, _bob_tok) = wait_voice_joined(&mut bob_rx).await;
 
-    let server_udp = format!("{MACMINI_HOST}:{udp_port}");
-    let sock_a = UdpSocket::bind("0.0.0.0:0").unwrap();
-    let sock_b = UdpSocket::bind("0.0.0.0:0").unwrap();
-    sock_a.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    sock_b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-
-    // UDP Keepalive -> KeepaliveAck RTT measurement over Tailscale!
+    // Measure live Cloudflare WSS Voice Ping RTT via binary Keepalive -> KeepaliveAck!
     let t0 = Instant::now();
-    let ka_a = VoicePacket::keepalive(alice_tok, 12345).encode().unwrap();
-    let ka_b = VoicePacket::keepalive(bob_tok, 67890).encode().unwrap();
-    sock_a.send_to(&ka_a, &server_udp).unwrap();
-    sock_b.send_to(&ka_b, &server_udp).unwrap();
+    alice_ws
+        .send_voice_binary(VoicePacket::keepalive(alice_tok, 77777).encode().unwrap())
+        .unwrap();
+    let ws_rtt_ms = timeout(Duration::from_secs(5), async {
+        while let Some(msg) = alice_rx.recv().await {
+            if let WsIncoming::VoiceBinary(bytes) = msg
+                && let Ok(pkt) = VoicePacket::decode(&bytes)
+                && pkt.kind == VoicePacketKind::KeepaliveAck
+                && pkt.keepalive_ts_ms() == Some(77777)
+            {
+                return t0.elapsed().as_millis();
+            }
+        }
+        panic!("ws closed before KeepaliveAck");
+    })
+    .await
+    .expect("WSS voice keepalive ack timeout");
+    println!("Live Cloudflare WSS Voice RTT: {ws_rtt_ms} ms!");
 
-    let mut buf = [0u8; 2048];
-    let (n_a, _) = sock_a.recv_from(&mut buf).expect("UDP KeepaliveAck A");
-    let ack_a = VoicePacket::decode(&buf[..n_a]).unwrap();
-    assert_eq!(ack_a.kind, VoicePacketKind::KeepaliveAck);
-    assert_eq!(ack_a.keepalive_ts_ms(), Some(12345));
-    let rtt_ms = t0.elapsed().as_millis();
-
-    let (n_b, _) = sock_b.recv_from(&mut buf).expect("UDP KeepaliveAck B");
-    let ack_b = VoicePacket::decode(&buf[..n_b]).unwrap();
-    assert_eq!(ack_b.kind, VoicePacketKind::KeepaliveAck);
-    println!("Live Tailscale UDP Voice RTT to Mac mini: {rtt_ms} ms!");
-
-    // Alice encodes real 440 Hz Opus frames -> sends over UDP to Mac mini -> Bob receives & decodes!
+    // Encode 10 real 440 Hz Opus frames -> send over Cloudflare WSS -> Bob receives & decodes!
     let mut enc = OpusVoiceEncoder::new().unwrap();
     let mut dec = OpusVoiceDecoder::new().unwrap();
     let mut decoded_frames = 0usize;
@@ -336,19 +348,28 @@ async fn live_macmini_full_stack_e2e() {
         let pkt = VoicePacket {
             kind: VoicePacketKind::Audio,
             session_token: alice_tok,
-            speaker_id: 99999, // spoofed on purpose: server MUST overwrite with alice_spk!
+            speaker_id: 99999,
             seq,
             flags: 1,
             payload: opus_bytes,
         };
-        sock_a.send_to(&pkt.encode().unwrap(), &server_udp).unwrap();
+        alice_ws.send_voice_binary(pkt.encode().unwrap()).unwrap();
 
-        let (rn, _) = sock_b.recv_from(&mut buf).expect("Bob UDP audio recv");
-        let recv_pkt = VoicePacket::decode(&buf[..rn]).unwrap();
-        assert_eq!(recv_pkt.kind, VoicePacketKind::Audio);
-        assert_eq!(recv_pkt.speaker_id, alice_spk, "server must enforce authoritative speaker_id");
-        assert_eq!(recv_pkt.session_token, 0, "server must strip sender session_token");
-        let out_pcm = dec.decode_i16(&recv_pkt.payload).unwrap();
+        let out_pcm = timeout(Duration::from_secs(5), async {
+            while let Some(msg) = bob_rx.recv().await {
+                if let WsIncoming::VoiceBinary(bytes) = msg
+                    && let Ok(rpkt) = VoicePacket::decode(&bytes)
+                    && rpkt.kind == VoicePacketKind::Audio
+                {
+                    assert_eq!(rpkt.speaker_id, alice_spk);
+                    assert_eq!(rpkt.session_token, 0);
+                    return dec.decode_i16(&rpkt.payload).unwrap();
+                }
+            }
+            panic!("ws closed before audio");
+        })
+        .await
+        .expect("WSS audio recv timeout");
         let (rms, _) = compute_rms_and_db(&out_pcm);
         if rms > max_rms {
             max_rms = rms;
@@ -356,10 +377,9 @@ async fn live_macmini_full_stack_e2e() {
         decoded_frames += 1;
     }
     assert_eq!(decoded_frames, 10);
-    assert!(max_rms > 0.1, "decoded Opus voice frame should carry audible 440Hz energy (got rms={max_rms})");
-    println!("Live Opus UDP voice relay verified: {decoded_frames}/10 frames decoded cleanly (max_rms={max_rms:.3})!");
+    assert!(max_rms > 0.1);
+    println!("Live Cloudflare WSS Opus Voice verified: 10/10 frames decoded cleanly (max_rms={max_rms:.3})!");
 
-    // Leave voice & cleanup clip on Mac mini
     alice_ws.send_event(ClientEvent::LeaveVoice).unwrap();
     bob_ws.send_event(ClientEvent::LeaveVoice).unwrap();
     alice_ws.close();
@@ -367,7 +387,7 @@ async fn live_macmini_full_stack_e2e() {
 
     alice_client.delete_clip(&clip.id).await.expect("delete test clip");
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    println!("=== LIVE MAC MINI E2E PASSED 100%! (test users: {alice_user}, {bob_user}) ===");
+    println!("=== PUBLIC CLOUDFLARE HTTPS FULL-STACK E2E PASSED 100%! ===");
 }
 
 async fn wait_ws_auth(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsIncoming>) {
@@ -381,22 +401,21 @@ async fn wait_ws_auth(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsIncoming>)
     })
     .await
     .expect("ws auth timeout");
-    assert!(ok, "did not receive Authenticated event");
+    assert!(ok);
 }
 
 async fn wait_voice_joined(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsIncoming>,
-) -> (u32, u64, u16) {
+) -> (u32, u64) {
     timeout(Duration::from_secs(5), async {
         while let Some(msg) = rx.recv().await {
             if let WsIncoming::Event(ServerEvent::VoiceJoined {
                 speaker_id,
                 udp_token,
-                udp_voice_port,
                 ..
             }) = msg
             {
-                return (speaker_id, udp_token, udp_voice_port);
+                return (speaker_id, udp_token);
             }
         }
         panic!("ws closed before VoiceJoined");

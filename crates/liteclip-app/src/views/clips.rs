@@ -181,7 +181,7 @@ pub fn draw_clips_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui) 
                                             painter.text(
                                                 thumb_rect.center(),
                                                 egui::Align2::CENTER_CENTER,
-                                                "â–¶",
+                                                "▶",
                                                 egui::FontId::proportional(24.0),
                                                 theme.text3,
                                             );
@@ -274,7 +274,7 @@ pub fn draw_clips_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui) 
                                                         ),
                                                         |ui| {
                                                             let star =
-                                                                if clip.favorite { "â˜…" } else { "â˜†" };
+                                                                if clip.favorite { "★" } else { "☆" };
                                                             let col = if clip.favorite {
                                                                 theme.gold
                                                             } else {
@@ -305,7 +305,7 @@ pub fn draw_clips_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui) 
                                                     if let Some(ref g) = clip.game
                                                         && !g.is_empty()
                                                     {
-                                                        meta = format!("{g} Â· {meta}");
+                                                        meta = format!("{g} · {meta}");
                                                     }
                                                     ui.label(
                                                         RichText::new(meta)

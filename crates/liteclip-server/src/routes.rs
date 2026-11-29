@@ -15,12 +15,12 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use liteclip_protocol::{
-    Album, AuthResponse, Channel, ChatMessage, ClipComment, CreateAlbumRequest,
+    AddFriendRequest, Album, AuthResponse, Channel, ChatMessage, ClipComment, CreateAlbumRequest,
     CreateChannelRequest, CreateCommentRequest, CreateDmRequest, CreateSquadRequest,
-    DmConversation, ErrorResponse, HealthResponse, JoinSquadRequest, LoginRequest,
-    MessageAttachment, PROTOCOL_VERSION, ReactionSummary, RegisterRequest, SendMessageRequest,
-    ServerEvent, Squad, SquadClip, SquadDetail, ToggleReactionRequest, UpdateAlbumRequest,
-    UpdateProfileRequest, UserPublic,
+    DmConversation, ErrorResponse, FriendEntry, HealthResponse, InviteUserToSquadRequest,
+    JoinSquadRequest, LoginRequest, MessageAttachment, PROTOCOL_VERSION, ReactionSummary,
+    RegisterRequest, SendMessageRequest, ServerEvent, Squad, SquadClip, SquadDetail,
+    ToggleReactionRequest, UpdateAlbumRequest, UpdateProfileRequest, UserPublic,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -155,6 +155,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/squads/join", post(join_squad))
         .route("/api/squads/{id}", get(get_squad_detail))
         .route("/api/squads/{id}/invite", post(regenerate_invite))
+        .route("/api/squads/{id}/members", post(add_squad_member))
         .route("/api/squads/{id}/leave", delete(leave_squad))
         // Channels
         .route("/api/squads/{id}/channels", post(create_channel))
@@ -191,8 +192,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(list_messages).post(send_message),
         )
         .route("/api/attachments/{att_id}", get(get_attachment))
-        // Direct Messages
+        // Direct Messages & Friends
         .route("/api/dms", get(list_dms).post(create_dm))
+        .route("/api/friends", get(list_friends))
+        .route("/api/friends/request", post(send_friend_request))
+        .route("/api/friends/{user_id}/accept", post(accept_friend_request))
+        .route("/api/friends/{user_id}", delete(remove_friend))
+        .route("/api/users/search", get(search_users))
         // Browser watch page & WebSocket
         .route("/watch/{clip_id}", get(watch_clip_page))
         .route("/ws", get(ws::ws_handler))
@@ -1396,4 +1402,143 @@ async fn cleanup_upload_files(clip_dest: &Path, thumb_dest: &Path) {
     let _ = tokio::fs::remove_file(temp_path_for(clip_dest)).await;
     let _ = tokio::fs::remove_file(thumb_dest).await;
     let _ = tokio::fs::remove_file(temp_path_for(thumb_dest)).await;
+}
+
+// ---- Friends, User Search & Direct Username Squad Invites ----
+
+#[derive(Deserialize)]
+struct UserSearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn search_users(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Query(query): Query<UserSearchQuery>,
+) -> ApiResult<Json<Vec<UserPublic>>> {
+    let mut users = state.db.search_users(&user.id, &query.q)?;
+    for u in &mut users {
+        u.online = state.ws_hub.is_online(&u.id);
+    }
+    Ok(Json(users))
+}
+
+async fn list_friends(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Json<Vec<FriendEntry>>> {
+    let mut list = state.db.list_friends(&user.id)?;
+    for entry in &mut list {
+        entry.user.online = state.ws_hub.is_online(&entry.user.id);
+    }
+    Ok(Json(list))
+}
+
+async fn send_friend_request(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<AddFriendRequest>,
+) -> ApiResult<Json<FriendEntry>> {
+    let username = req.username.trim();
+    if username.is_empty() {
+        return Err(ApiError::BadRequest("Enter a username".into()));
+    }
+    let (mut for_requester, mut for_target, target_id) =
+        state.db.send_friend_request(&user.id, username)?;
+    for_requester.user.online = state.ws_hub.is_online(&target_id);
+    for_target.user.online = state.ws_hub.is_online(&user.id);
+
+    state.ws_hub.send_to_users(
+        std::slice::from_ref(&target_id),
+        &ServerEvent::FriendUpdated { entry: for_target },
+        None,
+    );
+    state.ws_hub.send_to_users(
+        std::slice::from_ref(&user.id),
+        &ServerEvent::FriendUpdated {
+            entry: for_requester.clone(),
+        },
+        None,
+    );
+    Ok(Json(for_requester))
+}
+
+async fn accept_friend_request(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(peer_user_id): AxumPath<String>,
+) -> ApiResult<Json<FriendEntry>> {
+    let (mut for_accepter, mut for_peer) = state
+        .db
+        .accept_friend_request(&user.id, &peer_user_id)?;
+    for_accepter.user.online = state.ws_hub.is_online(&peer_user_id);
+    for_peer.user.online = state.ws_hub.is_online(&user.id);
+
+    state.ws_hub.send_to_users(
+        std::slice::from_ref(&peer_user_id),
+        &ServerEvent::FriendUpdated { entry: for_peer },
+        None,
+    );
+    state.ws_hub.send_to_users(
+        std::slice::from_ref(&user.id),
+        &ServerEvent::FriendUpdated {
+            entry: for_accepter.clone(),
+        },
+        None,
+    );
+    Ok(Json(for_accepter))
+}
+
+async fn remove_friend(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(peer_user_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let removed = state.db.remove_friend(&user.id, &peer_user_id)?;
+    if removed {
+        state.ws_hub.send_to_users(
+            std::slice::from_ref(&peer_user_id),
+            &ServerEvent::FriendRemoved {
+                user_id: user.id.clone(),
+            },
+            None,
+        );
+        state.ws_hub.send_to_users(
+            std::slice::from_ref(&user.id),
+            &ServerEvent::FriendRemoved {
+                user_id: peer_user_id,
+            },
+            None,
+        );
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn add_squad_member(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+    Json(req): Json<InviteUserToSquadRequest>,
+) -> ApiResult<Json<SquadDetail>> {
+    let username = req.username.trim();
+    if username.is_empty() {
+        return Err(ApiError::BadRequest("Enter a username".into()));
+    }
+    let (squad, target, newly_added) =
+        state
+            .db
+            .add_squad_member_by_username(&squad_id, &user.id, username)?;
+    if newly_added {
+        state.ws_hub.send_to_users(
+            std::slice::from_ref(&target.id),
+            &ServerEvent::SquadInvited {
+                squad,
+                invited_by: user.display_name.clone(),
+            },
+            None,
+        );
+    }
+    let detail = state.build_squad_detail(&squad_id)?;
+    Ok(Json(detail))
 }

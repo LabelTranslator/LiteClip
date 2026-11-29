@@ -349,8 +349,12 @@ impl VoiceEngine {
             }
         }
 
-        // Bind UDP socket if udp_port > 0 and server host resolves.
-        let udp_socket: Option<Arc<UdpSocket>> = if udp_port > 0 {
+        // Bind UDP socket only for non-HTTPS (direct LAN/Tailscale) servers.
+        // Public HTTPS servers (e.g., Cloudflare Tunnel) carry voice over WebSocket binary frames
+        // immediately with zero startup delay and live WS ping RTT!
+        let use_ws_only = server_host.trim().to_ascii_lowercase().starts_with("https://")
+            || server_host.trim().to_ascii_lowercase().starts_with("wss://");
+        let udp_socket: Option<Arc<UdpSocket>> = if !use_ws_only && udp_port > 0 {
             bind_udp_socket(&server_host, udp_port)
         } else {
             None
@@ -419,7 +423,7 @@ impl VoiceEngine {
             }
         }
 
-        // 4. UDP recv + keepalive + automatic WS fallback thread.
+        // 4. UDP recv + keepalive + automatic WS fallback thread (or pure WS keepalive loop for HTTPS/Cloudflare).
         if let Some(udp) = udp_socket {
             let shared = Arc::clone(&self.shared);
             let stop = Arc::clone(&stop_flag);
@@ -428,6 +432,17 @@ impl VoiceEngine {
                 .name("liteclip-voice-udp".into())
                 .spawn(move || {
                     udp_io_loop(shared, stop, udp, ws, udp_token);
+                })
+            {
+                threads.push(handle);
+            }
+        } else {
+            let stop = Arc::clone(&stop_flag);
+            let ws = ws_handle.clone();
+            if let Ok(handle) = thread::Builder::new()
+                .name("liteclip-voice-wska".into())
+                .spawn(move || {
+                    ws_keepalive_loop(stop, ws, udp_token);
                 })
             {
                 threads.push(handle);
@@ -851,6 +866,22 @@ fn udp_io_loop(
                 }
             },
         }
+    }
+}
+
+fn ws_keepalive_loop(stop_flag: Arc<AtomicBool>, ws: WsHandle, udp_token: u64) {
+    let mut last_sent: Option<Instant> = None;
+    const INTERVAL: Duration = Duration::from_millis(2000);
+    while !stop_flag.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if last_sent.is_none_or(|t| now.duration_since(t) >= INTERVAL) {
+            let ka = VoicePacket::keepalive(udp_token, now_epoch_ms());
+            if let Ok(encoded) = ka.encode() {
+                let _ = ws.send_voice_binary(encoded);
+            }
+            last_sent = Some(now);
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 

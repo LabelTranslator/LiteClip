@@ -219,6 +219,9 @@ impl eframe::App for LiteClipApp {
                         NavTab::Clips | NavTab::Favorites => {
                             views::clips::draw_clips_view(self, ctx, ui);
                         }
+                        NavTab::Friends => {
+                            views::friends::draw_friends_view(self, ui);
+                        }
                         NavTab::Squads => {
                             views::squads::draw_squads_view(self, ctx, ui);
                         }

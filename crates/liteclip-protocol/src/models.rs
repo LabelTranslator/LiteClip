@@ -248,6 +248,33 @@ pub struct CreateDmRequest {
     pub username: String,
 }
 
+// ---- Friends & Username Invites ----
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FriendStatus {
+    Accepted,
+    PendingIncoming,
+    PendingOutgoing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FriendEntry {
+    pub user: UserPublic,
+    pub status: FriendStatus,
+    pub since: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddFriendRequest {
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteUserToSquadRequest {
+    pub username: String,
+}
+
 // ---- Voice Rooms ----
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

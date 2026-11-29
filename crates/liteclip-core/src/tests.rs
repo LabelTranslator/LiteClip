@@ -256,7 +256,7 @@ fn config_save_and_load_round_trip() {
     assert_eq!(loaded.quality_720, 21);
     assert_eq!(loaded.clips_folder, cfg.clips_folder);
     assert_eq!(loaded.accent, "#3b82f6");
-    assert_eq!(loaded.server_url, "http://100.108.251.44:8480");
+    assert_eq!(loaded.server_url, liteclip_protocol::DEFAULT_SERVER_URL);
     assert_eq!(loaded.auth_token, "tok_secret_123");
     assert_eq!(loaded.username, "filip");
     assert!(!loaded.voice_noise_suppression);
