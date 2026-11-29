@@ -107,7 +107,7 @@ jobs:
         if: steps.ver.outputs.skip != 'true'
         shell: pwsh
         run: |
-          cargo test -p liteclip-protocol -p liteclip-net
+          cargo test -p liteclip-protocol -p liteclip-net -p liteclip-app
 
       - name: Build release LiteClip.exe
         if: steps.ver.outputs.skip != 'true'

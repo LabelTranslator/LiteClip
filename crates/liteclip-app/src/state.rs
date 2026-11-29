@@ -730,6 +730,13 @@ impl LiteClipApp {
         let Some(entry) = self.clips.iter().find(|c| c.id == clip_id).cloned() else {
             return;
         };
+        if !entry.path.is_file() {
+            self.push_toast(
+                format!("Clip file not found on disk: {}", entry.path.display()),
+                ToastKind::Error,
+            );
+            return;
+        }
         self.selected_clip_id = Some(clip_id.clone());
         self.rename_buf = entry.title.clone();
         self.renaming = false;
@@ -740,17 +747,19 @@ impl LiteClipApp {
         self.timeline = None;
         self.timeline_loading = true;
 
-        if let Some(ref exe) = self.ffmpeg_exe {
-            let _ = self.player.open(
+        if let Some(exe) = self.ffmpeg_exe.clone() {
+            if let Err(e) = self.player.open(
                 exe.clone(),
                 PlayerSource::LocalFile(entry.path.clone()),
                 Vec::new(),
-            );
-            self.player.set_master_volume(self.master_volume);
-            self.player.play();
+            ) {
+                self.push_toast(format!("Could not play clip: {e}"), ToastKind::Error);
+            } else {
+                self.player.set_master_volume(self.master_volume);
+                self.player.play();
+            }
 
             let cfg = self.cfg.clone();
-            let exe = exe.clone();
             let lib = Arc::clone(&self.library);
             let tx = self.tx.clone();
             let id = clip_id;
@@ -760,6 +769,12 @@ impl LiteClipApp {
                     .map_err(|e| e.to_string());
                 let _ = tx.send(AppEvent::TimelineReady(id, res));
             });
+        } else {
+            self.timeline_loading = false;
+            self.push_toast(
+                "FFmpeg is still initializing — playback will work once ready.",
+                ToastKind::Info,
+            );
         }
     }
 

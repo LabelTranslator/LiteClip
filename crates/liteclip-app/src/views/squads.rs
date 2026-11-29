@@ -710,6 +710,7 @@ fn draw_squad_clips_stage(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for clip in row {
+                        ui.push_id(&clip.id, |ui| {
                         egui::Frame::NONE
                             .fill(theme.surface)
                             .stroke(Stroke::new(1.0_f32, theme.border))
@@ -724,6 +725,7 @@ fn draw_squad_clips_stage(
                                         Vec2::new(card_w, thumb_h),
                                         Sense::click(),
                                     );
+                                    let tresp = tresp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                     let p = ui.painter();
                                     let top_r = CornerRadius {
                                         nw: 12,
@@ -818,15 +820,21 @@ fn draw_squad_clips_stage(
                                     egui::Frame::NONE
                                         .inner_margin(Margin::symmetric(12, 10))
                                         .show(ui, |ui| {
-                                            ui.add_sized(
-                                                [card_w - 24.0, 19.0],
-                                                egui::Label::new(semibold(
-                                                    &clip.title,
-                                                    13.5,
-                                                    theme.text,
-                                                ))
-                                                .truncate(),
-                                            );
+                                            let title_resp = ui
+                                                .add_sized(
+                                                    [card_w - 24.0, 19.0],
+                                                    egui::Label::new(semibold(
+                                                        &clip.title,
+                                                        13.5,
+                                                        theme.text,
+                                                    ))
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if title_resp.clicked() {
+                                                open_clip = Some(clip.clone());
+                                            }
                                             ui.add_space(2.0);
                                             let mut sub = format!(
                                                 "{} · {}",
@@ -890,6 +898,7 @@ fn draw_squad_clips_stage(
                                         });
                                 });
                             });
+                        });
                     }
                 });
                 ui.add_space(spacing);

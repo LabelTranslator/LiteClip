@@ -35,9 +35,11 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
         }
     }
 
-    // Request continuous repaint while playing video so GPU frames stay silky smooth
+    // Request continuous repaint while playing video (and fast poll until first frame arrives)
     if app.player.is_playing() {
         ctx.request_repaint();
+    } else if app.video_tex.is_none() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 
     let mut close_now = false;
@@ -170,7 +172,9 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
     } else {
         (avail_h * 0.50).clamp(220.0, 440.0)
     };
-    let (vrect, vresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), video_h), Sense::click());
+    let (vrect, vresp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), video_h), Sense::click());
+    let vresp = vresp.on_hover_cursor(egui::CursorIcon::PointingHand);
     ui.painter()
         .rect_filled(vrect, CornerRadius::same(10), Color32::BLACK);
 
@@ -237,6 +241,7 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
         let scrub = ui.add(egui::Slider::new(&mut pos, 0.0..=dur).show_value(false));
         if scrub.changed() {
             app.player.seek(pos);
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
 
         draw_icon(

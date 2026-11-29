@@ -868,3 +868,99 @@ fn extracts_ffmpeg_binary_from_nested_zip_archive() {
         b"MZ-fake-ffmpeg-binary-payload"
     );
 }
+
+#[test]
+fn clip_player_opens_local_mp4_decodes_frames_and_seeks() {
+    let Some(ffmpeg_exe) = Ffmpeg::find(&Config::default()) else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let mp4 = tmp.path().join("sample.mp4");
+
+    let status = std::process::Command::new(&ffmpeg_exe)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            mp4.to_str().unwrap(),
+        ])
+        .status()
+        .expect("spawn ffmpeg for sample mp4");
+    assert!(status.success(), "ffmpeg failed generating sample.mp4");
+
+    let player = crate::ClipPlayer::new();
+    player
+        .open(
+            ffmpeg_exe,
+            crate::PlayerSource::LocalFile(mp4),
+            Vec::new(),
+        )
+        .expect("ClipPlayer::open");
+    assert!(
+        player.duration_secs() >= 1.5,
+        "expected duration >= 1.5s, got {}",
+        player.duration_secs()
+    );
+
+    // Wait for frame 0 to decode (even before play() is called)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let mut first_frame = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(f) = player.latest_frame() {
+            first_frame = Some(f);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let f0 = first_frame.expect("expected first decoded video frame");
+    assert_eq!((f0.width, f0.height), (640, 360));
+    assert_eq!(f0.rgba.len(), 640 * 360 * 4);
+    assert!(
+        f0.rgba.iter().any(|&b| b != 0),
+        "decoded frame pixels should not be all zero"
+    );
+
+    // Play and confirm playback position advances
+    player.set_master_volume(0.0);
+    player.play();
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    assert!(
+        player.position_secs() > 0.08,
+        "expected playback position to advance, got {}",
+        player.position_secs()
+    );
+
+    // Seek to 1.0s and confirm position & frame PTS move forward
+    player.seek(1.0);
+    let seek_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let mut seek_pts = 0.0;
+    while std::time::Instant::now() < seek_deadline {
+        if let Some(f) = player.latest_frame()
+            && f.pts_sec >= 0.9
+        {
+            seek_pts = f.pts_sec;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        seek_pts >= 0.9,
+        "expected decoded frame after seek(1.0), got pts {seek_pts}"
+    );
+    player.close();
+}
