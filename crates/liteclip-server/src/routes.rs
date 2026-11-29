@@ -1277,53 +1277,102 @@ async fn watch_clip_page(
     };
 
     let html = format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} — LiteClip</title>
 <style>
-  :root {{ color-scheme: dark; }}
+  :root {{
+    color-scheme: dark;
+    --bg: #0b0c10;
+    --surface: #14151b;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #f3f4f6;
+    --text-2: #a3a7b3;
+    --text-3: #707584;
+    --accent: #e5484d;
+  }}
   * {{ box-sizing: border-box; }}
+  ::selection {{ background: rgba(229, 72, 77, 0.32); color: #fff; }}
+  :focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }}
   body {{
-    margin: 0; min-height: 100vh; background: #0b0d12; color: #f3f4f6;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    display: flex; align-items: center; justify-content: center; padding: 24px;
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
   }}
-  .card {{
-    width: 100%; max-width: 1040px; background: #141822;
-    border: 1px solid #242a3a; border-radius: 16px; overflow: hidden;
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  .topbar {{
+    position: sticky; top: 0; z-index: 10;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 28px; border-bottom: 1px solid var(--border);
+    background: rgba(11, 12, 16, 0.72);
+    -webkit-backdrop-filter: blur(22px) saturate(1.4);
+    backdrop-filter: blur(22px) saturate(1.4);
   }}
-  video {{ width: 100%; max-height: 75vh; display: block; background: #000; }}
-  .meta {{ padding: 20px 24px; }}
+  .brand {{
+    display: inline-flex; align-items: center; gap: 10px;
+    color: var(--text); text-decoration: none; font-weight: 600; font-size: 0.96rem; letter-spacing: -0.01em;
+  }}
+  .cta-sm {{
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 7px 14px; border-radius: 8px; background: rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-strong); color: var(--text); text-decoration: none;
+    font-size: 0.84rem; font-weight: 500; transition: background 140ms ease, transform 100ms ease;
+  }}
+  .cta-sm:hover {{ background: rgba(255, 255, 255, 0.14); }}
+  .cta-sm:active {{ transform: scale(0.98); }}
+  .wrap {{ max-width: 1040px; margin: 32px auto; padding: 0 24px 48px; }}
+  .player {{
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 16px; overflow: hidden;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  }}
+  video {{ width: 100%; max-height: 74vh; display: block; background: #000; }}
+  .meta {{ padding: 22px 26px; }}
   .top {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
-  h1 {{ margin: 0; font-size: 1.25rem; font-weight: 600; }}
+  h1 {{ margin: 0; font-size: 1.3rem; font-weight: 600; letter-spacing: -0.015em; }}
   .badge {{
     font-size: 0.78rem; padding: 3px 10px; border-radius: 999px;
-    background: #232946; color: #a5b4fc; border: 1px solid #353f6e;
+    background: rgba(255, 255, 255, 0.07); color: var(--text-2); border: 1px solid var(--border);
   }}
-  .by {{ margin-top: 8px; color: #9ca3af; font-size: 0.9rem; }}
-  .desc {{ margin: 12px 0 0; color: #d1d5db; line-height: 1.5; white-space: pre-wrap; }}
+  .by {{ margin-top: 8px; color: var(--text-2); font-size: 0.9rem; }}
+  .by strong {{ color: var(--text); font-weight: 500; }}
+  .desc {{ margin: 14px 0 0; color: var(--text-2); line-height: 1.55; max-width: 70ch; white-space: pre-wrap; }}
+  @media (prefers-reduced-transparency: reduce) {{
+    .topbar {{ background: var(--bg); backdrop-filter: none; -webkit-backdrop-filter: none; }}
+  }}
 </style>
 </head>
 <body>
-  <main class="card">
-    <video controls playsinline preload="metadata"{poster_attr}>
-      <source src="{stream_url}" type="video/mp4">
-    </video>
-    <section class="meta">
-      <div class="top">
-        <h1>{title}</h1>
-        {game_badge}
-      </div>
-      <div class="by">Uploaded by <strong>{uploader}</strong></div>
-      {desc_html}
-    </section>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.2" stroke="#e5484d" stroke-width="2.2"/>
+        <circle cx="12" cy="12" r="4.4" fill="#e5484d"/>
+      </svg>
+      LiteClip
+    </a>
+    <a class="cta-sm" href="/download">Get LiteClip for Windows</a>
+  </header>
+  <main class="wrap">
+    <div class="player">
+      <video controls playsinline preload="metadata"{poster_attr}>
+        <source src="{stream_url}" type="video/mp4">
+      </video>
+      <section class="meta">
+        <div class="top">
+          <h1>{title}</h1>
+          {game_badge}
+        </div>
+        <div class="by">Uploaded by <strong>{uploader}</strong></div>
+        {desc_html}
+      </section>
+    </div>
   </main>
 </body>
-</html>"#
+</html>"##
     );
 
     Ok(Html(html))
@@ -1557,100 +1606,402 @@ async fn download_latest_redirect() -> Redirect {
 
 async fn download_landing_page() -> Html<String> {
     let html = format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LiteClip — Fast Game Clipper, Squads &amp; Voice</title>
+<title>LiteClip — Game Clipper, Squads &amp; Voice for Windows</title>
 <style>
-  :root {{ color-scheme: dark; }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; min-height: 100vh; background: #0e0f12; color: #f3f4f6;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    display: flex; align-items: center; justify-content: center; padding: 24px;
+  :root {{
+    color-scheme: dark;
+    --bg: #0a0b0f;
+    --surface: #13151b;
+    --surface-2: #1a1c24;
+    --surface-3: #232631;
+    --border: rgba(255, 255, 255, 0.07);
+    --border-strong: rgba(255, 255, 255, 0.13);
+    --text: #f4f5f7;
+    --text-2: #a5aab8;
+    --text-3: #868c9e;
+    --accent: #d4353b;
+    --accent-hover: #bf2b31;
+    --green: #34d384;
+    --blue: #60a5fa;
+    --purple: #a78bfa;
   }}
-  .card {{
-    width: 100%; max-width: 560px; background: #15171d;
-    border: 1px solid #262936; border-radius: 18px; padding: 34px 32px;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  * {{ box-sizing: border-box; }}
+  html {{ scroll-behavior: smooth; }}
+  ::selection {{ background: rgba(229, 72, 77, 0.34); color: #fff; }}
+  :focus-visible {{ outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 8px; }}
+  ::-webkit-scrollbar {{ width: 8px; height: 8px; }}
+  ::-webkit-scrollbar-track {{ background: var(--bg); }}
+  ::-webkit-scrollbar-thumb {{ background: #262936; border-radius: 99px; }}
+  body {{
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI Variable", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    overflow-x: hidden;
+  }}
+
+  /* Apple Liquid Glass sticky top bar */
+  .nav {{
+    position: sticky; top: 0; z-index: 40;
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 11, 15, 0.72);
+    -webkit-backdrop-filter: blur(22px) saturate(1.45);
+    backdrop-filter: blur(22px) saturate(1.45);
+  }}
+  .nav-inner {{
+    max-width: 1120px; margin: 0 auto; padding: 13px 28px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
   }}
   .brand {{
-    display: flex; align-items: center; gap: 10px; margin-bottom: 14px;
+    display: inline-flex; align-items: center; gap: 10px;
+    color: var(--text); text-decoration: none; font-weight: 600; font-size: 0.98rem; letter-spacing: -0.015em;
   }}
-  .dot {{
-    width: 12px; height: 12px; border-radius: 999px; background: #e5484d;
-    box-shadow: 0 0 14px rgba(229, 72, 77, 0.7);
+  .nav-links {{ display: flex; align-items: center; gap: 20px; }}
+  .nav-link {{
+    color: var(--text-2); text-decoration: none; font-size: 0.87rem; font-weight: 500;
+    transition: color 140ms ease;
   }}
-  h1 {{ margin: 0; font-size: 1.7rem; font-weight: 700; letter-spacing: -0.02em; }}
-  .tag {{
-    margin-left: auto; font-size: 0.78rem; padding: 4px 10px; border-radius: 999px;
-    background: #22171b; color: #ff8b8f; border: 1px solid #482329;
+  .nav-link:hover {{ color: var(--text); }}
+  .nav-dl {{
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 7px 14px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.09); border: 1px solid var(--border-strong);
+    color: var(--text); text-decoration: none; font-size: 0.84rem; font-weight: 500;
+    transition: background 140ms ease, transform 100ms ease;
   }}
-  .sub {{
-    margin: 0 0 24px; color: #9ca3af; font-size: 0.98rem; line-height: 1.5;
+  .nav-dl:hover {{ background: rgba(255, 255, 255, 0.15); }}
+  .nav-dl:active {{ transform: scale(0.97); }}
+
+  /* Hero */
+  .hero {{
+    max-width: 1120px; margin: 0 auto; padding: 72px 28px 36px;
+    text-align: center;
   }}
-  .btn {{
-    display: block; width: 100%; text-align: center; text-decoration: none;
-    background: #e5484d; color: #fff; font-weight: 600; font-size: 1.05rem;
-    padding: 14px 20px; border-radius: 12px;
-    transition: background 120ms ease, transform 120ms ease;
+  h1 {{
+    margin: 0 auto; max-width: 15ch;
+    font-size: clamp(2.65rem, 6vw, 4.35rem);
+    font-weight: 700; line-height: 1.04; letter-spacing: -0.036em;
+    color: var(--text); text-wrap: balance;
   }}
-  .btn:hover {{ background: #f0555a; transform: translateY(-1px); }}
-  .alt {{
-    display: block; text-align: center; margin-top: 10px;
-    font-size: 0.85rem; color: #8c93a4; text-decoration: none;
+  .lead {{
+    margin: 20px auto 0; max-width: 54ch;
+    font-size: clamp(1.02rem, 1.8vw, 1.18rem);
+    line-height: 1.55; color: var(--text-2); font-weight: 400; text-wrap: balance;
   }}
-  .alt:hover {{ color: #d1d5db; }}
-  .steps {{
-    margin: 26px 0 0; padding: 20px 0 0; border-top: 1px solid #262936;
-    display: grid; gap: 12px;
+  .actions {{
+    margin-top: 30px; display: flex; align-items: center; justify-content: center;
+    gap: 12px; flex-wrap: wrap;
   }}
-  .step {{
-    display: flex; gap: 12px; align-items: flex-start; font-size: 0.92rem; color: #d1d5db;
+  .btn-primary {{
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 13px 24px; border-radius: 12px;
+    background: var(--accent); color: #fff; text-decoration: none;
+    font-weight: 600; font-size: 0.98rem; letter-spacing: -0.01em;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+    transition: background 140ms ease, transform 100ms ease;
   }}
-  .num {{
-    flex: 0 0 auto; width: 24px; height: 24px; border-radius: 999px;
-    background: #1e212b; border: 1px solid #323747; color: #f3f4f6;
-    display: inline-flex; align-items: center; justify-content: center;
-    font-size: 0.8rem; font-weight: 600;
+  .btn-primary:hover {{ background: var(--accent-hover); }}
+  .btn-primary:active {{ transform: scale(0.975); }}
+  .btn-secondary {{
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 13px 20px; border-radius: 12px;
+    background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border-strong);
+    color: var(--text); text-decoration: none; font-weight: 500; font-size: 0.95rem;
+    transition: background 140ms ease, transform 100ms ease;
   }}
-  .note {{
-    margin-top: 20px; padding: 12px 14px; border-radius: 10px;
-    background: #111319; border: 1px solid #222531; color: #9ca3af;
-    font-size: 0.84rem; line-height: 1.45;
+  .btn-secondary:hover {{ background: rgba(255, 255, 255, 0.11); }}
+  .btn-secondary:active {{ transform: scale(0.975); }}
+  .meta-line {{
+    margin-top: 14px; font-size: 0.83rem; color: var(--text-3);
+    font-variant-numeric: tabular-nums;
   }}
-  code {{
+
+  /* Interactive-fidelity desktop app showcase */
+  .stage-wrap {{
+    max-width: 1040px; margin: 42px auto 0; padding: 0 28px;
+  }}
+  .app-frame {{
+    background: #101116; border: 1px solid var(--border-strong);
+    border-radius: 16px; overflow: hidden;
+    box-shadow: 0 36px 90px rgba(0, 0, 0, 0.68);
+  }}
+  .app-titlebar {{
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 16px; background: #131419; border-bottom: 1px solid var(--border);
+    font-size: 0.78rem; color: var(--text-3);
+  }}
+  .app-title-l {{ display: flex; align-items: center; gap: 8px; color: var(--text-2); font-weight: 500; }}
+  .app-body {{
+    display: grid; grid-template-columns: 196px 1fr; min-height: 360px; text-align: left;
+  }}
+  .app-side {{
+    background: #121318; border-right: 1px solid var(--border);
+    padding: 14px 10px; display: flex; flex-direction: column; justify-content: space-between;
+  }}
+  .side-nav {{ display: grid; gap: 3px; }}
+  .side-item {{
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 7px 10px; border-radius: 7px; font-size: 0.82rem; color: var(--text-2);
+  }}
+  .side-item.active {{ background: rgba(255, 255, 255, 0.08); color: var(--text); font-weight: 600; }}
+  .side-item span.l {{ display: inline-flex; align-items: center; gap: 8px; }}
+  .pill-live {{
+    font-size: 0.72rem; font-weight: 600; color: var(--green);
+    background: rgba(52, 211, 132, 0.14); padding: 2px 7px; border-radius: 99px;
+  }}
+  .side-foot {{
+    padding-top: 12px; border-top: 1px solid var(--border);
+    display: grid; gap: 8px; font-size: 0.75rem; color: var(--text-3);
+  }}
+  .rec-chip {{
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; display: flex; align-items: center; justify-content: space-between; color: var(--text);
+    font-weight: 500;
+  }}
+  .dot {{ width: 7px; height: 7px; flex: 0 0 7px; border-radius: 99px; display: inline-block; }}
+  .app-main {{ padding: 18px 20px; display: grid; gap: 14px; background: #0d0e12; }}
+  .voice-bar {{
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    padding: 10px 14px; border-radius: 10px;
+    background: rgba(52, 211, 132, 0.08); border: 1px solid rgba(52, 211, 132, 0.24);
+    font-size: 0.82rem;
+  }}
+  .voice-l {{ display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-weight: 600; color: var(--text); }}
+  .voice-tag {{
+    font-size: 0.74rem; font-weight: 500; color: var(--text-2); white-space: nowrap;
+    background: rgba(255, 255, 255, 0.06); padding: 3px 8px; border-radius: 6px;
+    font-variant-numeric: tabular-nums;
+  }}
+  .mixer {{
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 14px 16px; display: grid; gap: 10px;
+  }}
+  .mixer-head {{
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;
+    font-size: 0.84rem; font-weight: 600; color: var(--text);
+  }}
+  .mixer-sub {{ font-size: 0.76rem; font-weight: 400; color: var(--text-3); }}
+  .track {{
+    display: grid; grid-template-columns: 126px 1fr; align-items: center; gap: 12px;
+    padding: 7px 10px; border-radius: 8px; background: var(--surface-2);
+  }}
+  .track-name {{
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 0.78rem; font-weight: 500; color: var(--text); white-space: nowrap;
+  }}
+  .wave {{
+    height: 26px; display: flex; align-items: center; gap: 3px; overflow: hidden;
+  }}
+  .wave i {{
+    display: block; flex: 1 1 0; max-width: 6px; border-radius: 99px; opacity: 0.9;
+  }}
+
+  /* Editorial sections */
+  .sections {{
+    max-width: 1040px; margin: 84px auto 0; padding: 0 28px;
+    display: grid; gap: 56px;
+  }}
+  .row {{
+    display: grid; grid-template-columns: 1.05fr 1fr; gap: 40px; align-items: start;
+    padding-top: 40px; border-top: 1px solid var(--border);
+  }}
+  .row h2 {{
+    margin: 0; font-size: clamp(1.45rem, 2.6vw, 1.9rem);
+    font-weight: 650; letter-spacing: -0.026em; line-height: 1.15;
+  }}
+  .row p {{
+    margin: 12px 0 0; color: var(--text-2); font-size: 0.96rem; line-height: 1.62; max-width: 52ch;
+  }}
+  .specs {{
+    display: grid; gap: 12px; align-content: start;
+  }}
+  .spec-item {{
+    display: flex; align-items: baseline; justify-content: space-between; gap: 16px;
+    padding: 12px 0; border-bottom: 1px solid var(--border); font-size: 0.9rem;
+  }}
+  .spec-item:last-child {{ border-bottom: none; }}
+  .spec-k {{ color: var(--text-2); }}
+  .spec-v {{ color: var(--text); font-weight: 550; font-variant-numeric: tabular-nums; text-align: right; }}
+  kbd {{
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-    background: #1d202a; padding: 1px 6px; border-radius: 5px; color: #f3f4f6;
+    font-size: 0.82rem; padding: 2px 7px; border-radius: 6px;
+    background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text);
+  }}
+
+  /* Footer */
+  footer {{
+    max-width: 1040px; margin: 88px auto 0; padding: 28px 28px 56px;
+    border-top: 1px solid var(--border);
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap;
+    color: var(--text-3); font-size: 0.83rem; line-height: 1.55;
+  }}
+  footer strong {{ color: var(--text-2); font-weight: 550; }}
+  footer a {{ color: var(--text-2); text-decoration: none; }}
+  footer a:hover {{ color: var(--text); }}
+
+  @media (max-width: 820px) {{
+    .hero {{ padding-top: 48px; }}
+    .app-body {{ grid-template-columns: 1fr; }}
+    .app-side {{ display: none; }}
+    .row {{ grid-template-columns: 1fr; gap: 20px; }}
+    .track {{ grid-template-columns: 96px 1fr; }}
+  }}
+  @media (prefers-reduced-transparency: reduce) {{
+    .nav {{ background: var(--bg); backdrop-filter: none; -webkit-backdrop-filter: none; }}
   }}
 </style>
 </head>
 <body>
-  <main class="card">
-    <div class="brand">
-      <span class="dot"></span>
-      <h1>LiteClip</h1>
-      <span class="tag">Windows · Auto-Updates</span>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.2" stroke="#e5484d" stroke-width="2.2"/>
+          <circle cx="12" cy="12" r="4.4" fill="#e5484d"/>
+        </svg>
+        LiteClip
+      </a>
+      <div class="nav-links">
+        <a class="nav-link" href="{RELEASES_PAGE_URL}">Releases</a>
+        <a class="nav-dl" href="/download">Download</a>
+      </div>
     </div>
-    <p class="sub">
-      Ultra-lightweight Rust game clipper with Squads, Albums, Chat &amp; low-latency Voice Calls
-      — built to replace heavy clippers and Discord while keeping your FPS high.
+  </nav>
+
+  <section class="hero">
+    <h1>Clip. Talk. Share.</h1>
+    <p class="lead">
+      A native Rust game clipper for Windows with Squads, Albums, and low-latency voice calls — built so you can close heavy clippers and Discord while keeping your FPS.
     </p>
-    <a class="btn" href="/download">Download LiteClip for Windows (LiteClip.exe)</a>
-    <a class="alt" href="{RELEASES_PAGE_URL}">View release notes on GitHub</a>
-    <div class="steps">
-      <div class="step"><span class="num">1</span><span>Run <code>LiteClip.exe</code> — it installs itself automatically (no admin rights needed) and fetches its video engine on first start.</span></div>
-      <div class="step"><span class="num">2</span><span>Open <strong>Friends</strong>, <strong>Squads</strong>, or <strong>Chat &amp; Voice</strong> and pick a username to create your account.</span></div>
-      <div class="step"><span class="num">3</span><span>Add your friends by username, hop into voice, and press <code>F8</code> to clip with per-friend audio tracks.</span></div>
+    <div class="actions">
+      <a class="btn-primary" href="/download">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5"/>
+          <path d="M4 19h16"/>
+        </svg>
+        Download for Windows
+      </a>
+      <a class="btn-secondary" href="{RELEASES_PAGE_URL}">Release notes</a>
     </div>
-    <div class="note">
-      If Windows SmartScreen shows <em>&ldquo;Windows protected your PC&rdquo;</em>, click <strong>More info</strong> &rarr; <strong>Run anyway</strong>. LiteClip updates itself automatically whenever a new version is pushed.
+    <div class="meta-line">Windows 10 &amp; 11 · No admin rights required · Automatic GitHub updates</div>
+  </section>
+
+  <section class="stage-wrap" aria-label="LiteClip workspace preview">
+    <div class="app-frame">
+      <div class="app-titlebar">
+        <span class="app-title-l">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" stroke="#e5484d" stroke-width="2.4"/>
+            <circle cx="12" cy="12" r="4.2" fill="#e5484d"/>
+          </svg>
+          LiteClip
+        </span>
+        <span>NVENC Zero-Copy · 105 MB RAM</span>
+      </div>
+      <div class="app-body">
+        <aside class="app-side">
+          <div class="side-nav">
+            <div class="side-item"><span class="l">Clips</span><span>2,226</span></div>
+            <div class="side-item"><span class="l">Favorites</span><span>28</span></div>
+            <div class="side-item"><span class="l">Friends</span><span>4</span></div>
+            <div class="side-item active"><span class="l">Squads</span><span class="pill-live">LIVE</span></div>
+            <div class="side-item"><span class="l">Settings</span></div>
+          </div>
+          <div class="side-foot">
+            <div class="rec-chip">
+              <span><span class="dot" style="background:var(--accent);margin-right:7px;"></span>Recording · 30 s</span>
+              <span style="color:var(--text-3)">F8</span>
+            </div>
+            <div>2.41 GB / 20 GB</div>
+          </div>
+        </aside>
+        <div class="app-main">
+          <div class="voice-bar">
+            <div class="voice-l">
+              <span class="dot" style="background:var(--green);"></span>
+              Voice Lounge
+              <span class="voice-tag">Cloud Voice · 9 ms</span>
+              <span class="voice-tag" style="color:var(--green);background:rgba(52,211,132,0.12);">Opus + RNNoise</span>
+            </div>
+            <span style="font-size:0.76rem;color:var(--text-2);">Per-friend clip tracks active</span>
+          </div>
+          <div class="mixer">
+            <div class="mixer-head">
+              <span>Multi-Track Clip Timeline</span>
+              <span class="mixer-sub">Every friend saved on an isolated audio track</span>
+            </div>
+            <div class="track">
+              <span class="track-name"><span class="dot" style="background:var(--blue);"></span>Game Audio</span>
+              <div class="wave">
+                <i style="height:35%;background:var(--blue)"></i><i style="height:60%;background:var(--blue)"></i><i style="height:48%;background:var(--blue)"></i><i style="height:82%;background:var(--blue)"></i><i style="height:65%;background:var(--blue)"></i><i style="height:42%;background:var(--blue)"></i><i style="height:76%;background:var(--blue)"></i><i style="height:94%;background:var(--blue)"></i><i style="height:58%;background:var(--blue)"></i><i style="height:38%;background:var(--blue)"></i><i style="height:70%;background:var(--blue)"></i><i style="height:88%;background:var(--blue)"></i><i style="height:50%;background:var(--blue)"></i><i style="height:64%;background:var(--blue)"></i><i style="height:78%;background:var(--blue)"></i><i style="height:40%;background:var(--blue)"></i><i style="height:54%;background:var(--blue)"></i><i style="height:86%;background:var(--blue)"></i><i style="height:72%;background:var(--blue)"></i><i style="height:46%;background:var(--blue)"></i><i style="height:62%;background:var(--blue)"></i><i style="height:90%;background:var(--blue)"></i><i style="height:68%;background:var(--blue)"></i><i style="height:44%;background:var(--blue)"></i><i style="height:56%;background:var(--blue)"></i><i style="height:80%;background:var(--blue)"></i><i style="height:66%;background:var(--blue)"></i><i style="height:36%;background:var(--blue)"></i><i style="height:52%;background:var(--blue)"></i><i style="height:74%;background:var(--blue)"></i><i style="height:60%;background:var(--blue)"></i><i style="height:42%;background:var(--blue)"></i><i style="height:84%;background:var(--blue)"></i><i style="height:92%;background:var(--blue)"></i><i style="height:58%;background:var(--blue)"></i><i style="height:40%;background:var(--blue)"></i><i style="height:68%;background:var(--blue)"></i><i style="height:78%;background:var(--blue)"></i><i style="height:48%;background:var(--blue)"></i><i style="height:34%;background:var(--blue)"></i>
+              </div>
+            </div>
+            <div class="track">
+              <span class="track-name"><span class="dot" style="background:var(--purple);"></span>Voice: Alex</span>
+              <div class="wave">
+                <i style="height:14%;background:var(--purple)"></i><i style="height:16%;background:var(--purple)"></i><i style="height:52%;background:var(--purple)"></i><i style="height:84%;background:var(--purple)"></i><i style="height:66%;background:var(--purple)"></i><i style="height:28%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:68%;background:var(--purple)"></i><i style="height:92%;background:var(--purple)"></i><i style="height:74%;background:var(--purple)"></i><i style="height:46%;background:var(--purple)"></i><i style="height:18%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:62%;background:var(--purple)"></i><i style="height:86%;background:var(--purple)"></i><i style="height:54%;background:var(--purple)"></i><i style="height:22%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:44%;background:var(--purple)"></i><i style="height:78%;background:var(--purple)"></i><i style="height:90%;background:var(--purple)"></i><i style="height:62%;background:var(--purple)"></i><i style="height:30%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:58%;background:var(--purple)"></i><i style="height:82%;background:var(--purple)"></i><i style="height:70%;background:var(--purple)"></i><i style="height:38%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:50%;background:var(--purple)"></i><i style="height:76%;background:var(--purple)"></i><i style="height:48%;background:var(--purple)"></i><i style="height:20%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i><i style="height:14%;background:var(--purple)"></i>
+              </div>
+            </div>
+            <div class="track">
+              <span class="track-name"><span class="dot" style="background:var(--green);"></span>Microphone</span>
+              <div class="wave">
+                <i style="height:16%;background:var(--green)"></i><i style="height:44%;background:var(--green)"></i><i style="height:72%;background:var(--green)"></i><i style="height:34%;background:var(--green)"></i><i style="height:16%;background:var(--green)"></i><i style="height:54%;background:var(--green)"></i><i style="height:84%;background:var(--green)"></i><i style="height:62%;background:var(--green)"></i><i style="height:20%;background:var(--green)"></i><i style="height:16%;background:var(--green)"></i><i style="height:64%;background:var(--green)"></i><i style="height:88%;background:var(--green)"></i><i style="height:50%;background:var(--green)"></i><i style="height:18%;background:var(--green)"></i><i style="height:58%;background:var(--green)"></i><i style="height:28%;background:var(--green)"></i><i style="height:16%;background:var(--green)"></i><i style="height:46%;background:var(--green)"></i><i style="height:76%;background:var(--green)"></i><i style="height:54%;background:var(--green)"></i><i style="height:18%;background:var(--green)"></i><i style="height:16%;background:var(--green)"></i><i style="height:60%;background:var(--green)"></i><i style="height:86%;background:var(--green)"></i><i style="height:68%;background:var(--green)"></i><i style="height:24%;background:var(--green)"></i><i style="height:16%;background:var(--green)"></i><i style="height:52%;background:var(--green)"></i><i style="height:78%;background:var(--green)"></i><i style="height:42%;background:var(--green)"></i><i style="height:16%;background:var(--green)"></i><i style="height:16%;background:var(--green)"></i><i style="height:66%;background:var(--green)"></i><i style="height:90%;background:var(--green)"></i><i style="height:58%;background:var(--green)"></i><i style="height:26%;background:var(--green)"></i><i style="height:16%;background:var(--green)"></i><i style="height:44%;background:var(--green)"></i><i style="height:62%;background:var(--green)"></i><i style="height:22%;background:var(--green)"></i>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
+  </section>
+
+  <main class="sections">
+    <section class="row">
+      <div>
+        <h2>Hardware capture that stays out of your way.</h2>
+        <p>
+          LiteClip keeps a rolling hardware-encoded replay buffer on your GPU (NVIDIA NVENC, AMD AMF, or Intel Quick Sync) and survives Alt-Tab and resolution changes without cutting your clips short.
+        </p>
+      </div>
+      <div class="specs">
+        <div class="spec-item"><span class="spec-k">Quick 720p clip</span><span class="spec-v"><kbd>F8</kbd></span></div>
+        <div class="spec-item"><span class="spec-k">Full-resolution clip</span><span class="spec-v"><kbd>Shift</kbd> + <kbd>F8</kbd></span></div>
+        <div class="spec-item"><span class="spec-k">Frame rate</span><span class="spec-v">60, 120, or Match Monitor</span></div>
+        <div class="spec-item"><span class="spec-k">Audio isolation</span><span class="spec-v">Game, Mic, Discord &amp; Per-Friend Voice</span></div>
+      </div>
+    </section>
+
+    <section class="row">
+      <div>
+        <h2>Squads, Albums, and Voice in one quiet window.</h2>
+        <p>
+          Pick a username in five seconds, add friends directly by username, organize your best moments into shared Albums, and hop into Opus voice rooms with AI noise suppression — no port forwarding or server config.
+        </p>
+      </div>
+      <div class="specs">
+        <div class="spec-item"><span class="spec-k">Add friends</span><span class="spec-v">By @username</span></div>
+        <div class="spec-item"><span class="spec-k">Voice engine</span><span class="spec-v">Pure-Rust Opus + RNNoise</span></div>
+        <div class="spec-item"><span class="spec-k">Clip sharing</span><span class="spec-v">Squads, Albums, Watch links &amp; Ctrl+V</span></div>
+        <div class="spec-item"><span class="spec-k">Updates</span><span class="spec-v">Automatic on startup</span></div>
+      </div>
+    </section>
   </main>
+
+  <footer>
+    <div style="max-width:58ch;">
+      <strong>First launch note:</strong> Windows SmartScreen may show <em>&ldquo;Windows protected your PC&rdquo;</em> because LiteClip is unsigned. Click <strong>More info</strong> &rarr; <strong>Run anyway</strong>. On first launch, LiteClip installs itself to your user folder and downloads FFmpeg (~83 MB) once.
+    </div>
+    <div>
+      <strong>Uninstall anytime:</strong> Settings &rarr; Apps &rarr; LiteClip.<br>
+      Your clips always stay in <code>Videos\LiteClip</code> · <a href="{RELEASES_PAGE_URL}">GitHub</a>
+    </div>
+  </footer>
 </body>
-</html>"#
+</html>"##
     );
     Html(html)
 }

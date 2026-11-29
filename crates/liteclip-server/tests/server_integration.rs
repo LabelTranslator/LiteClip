@@ -1685,7 +1685,7 @@ async fn public_download_landing_and_redirect() {
         .unwrap();
     assert_eq!(landing.status(), StatusCode::OK);
     let html = landing.text().await.unwrap();
-    assert!(html.contains("Download LiteClip for Windows"));
+    assert!(html.contains("Download for Windows"));
     assert!(html.contains("href=\"/download\""));
 
     let no_redir = Client::builder()

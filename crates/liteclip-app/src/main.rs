@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod icons;
 mod recorder;
 mod state;
 mod theme;
@@ -76,6 +77,7 @@ fn main() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            theme::install_fonts(&cc.egui_ctx);
             let app = LiteClipApp::new(start_minimized, just_updated);
             app.theme.apply(&cc.egui_ctx);
             apply_dark_titlebar(cc);
@@ -196,13 +198,13 @@ impl eframe::App for LiteClipApp {
         // Left Sidebar (hidden only when local clip player is fullscreen)
         if !self.fullscreen_player {
             egui::SidePanel::left("liteclip_sidebar")
-                .exact_width(226.0)
+                .exact_width(232.0)
                 .resizable(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(theme.bg_side)
                         .stroke(Stroke::new(1.0_f32, theme.border))
-                        .inner_margin(Margin::same(12)),
+                        .inner_margin(Margin::symmetric(12, 14)),
                 )
                 .show(ctx, |ui| {
                     views::sidebar::draw_sidebar(self, ui);
@@ -214,29 +216,36 @@ impl eframe::App for LiteClipApp {
             egui::TopBottomPanel::bottom("busy_bar")
                 .frame(
                     egui::Frame::NONE
-                        .fill(theme.surface)
+                        .fill(theme.bg_side)
                         .stroke(Stroke::new(1.0_f32, theme.border))
-                        .inner_margin(Margin::symmetric(16, 8)),
+                        .inner_margin(Margin::symmetric(18, 10)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(label).size(12.5).strong().color(theme.text));
-                        ui.add(
-                            egui::ProgressBar::new(self.busy_progress.clamp(0.0, 1.0))
-                                .desired_width(220.0)
-                                .show_percentage(),
-                        );
+                        ui.label(theme::semibold(label, 12.5, theme.text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::ProgressBar::new(self.busy_progress.clamp(0.0, 1.0))
+                                    .desired_width(220.0)
+                                    .show_percentage(),
+                            );
+                        });
                     });
                 });
         }
 
         // Main Workspace Area
+        let workspace_margin = if self.nav == NavTab::Squads && self.me.is_some() && self.selected_clip_id.is_none() {
+            Margin::same(16)
+        } else {
+            Margin::symmetric(24, 20)
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(theme.bg)
-                    .inner_margin(Margin::same(18)),
+                    .inner_margin(workspace_margin),
             )
             .show(ctx, |ui| {
                 if self.selected_clip_id.is_some() {
@@ -252,9 +261,6 @@ impl eframe::App for LiteClipApp {
                         NavTab::Squads => {
                             views::squads::draw_squads_view(self, ctx, ui);
                         }
-                        NavTab::ChatVoice => {
-                            views::chat_voice::draw_chat_voice_view(self, ctx, ui);
-                        }
                         NavTab::Settings => {
                             views::settings::draw_settings_view(self, ctx, ui);
                         }
@@ -262,35 +268,44 @@ impl eframe::App for LiteClipApp {
                 }
             });
 
-        // Global Post-to-Squad Modal (reachable from both Clips & Editor!)
+        // Global Post-to-Squad Sheet (reachable from both Clips & Editor)
         views::squads::draw_post_clip_modal(self, ctx);
 
-        // Floating Toast Notifications (bottom-right)
+        // Floating Toast Notifications (bottom-right, elevated macOS glass pill)
         if !self.toasts.is_empty() {
             egui::Area::new(egui::Id::new("liteclip_toasts"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -18.0])
+                .anchor(egui::Align2::RIGHT_BOTTOM, [-20.0, -20.0])
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     ui.vertical(|ui| {
                         for t in &self.toasts {
-                            let border = match t.kind {
+                            let dot_color = match t.kind {
                                 ToastKind::Success => theme.green,
                                 ToastKind::Error => theme.red,
-                                ToastKind::Info => theme.border2,
+                                ToastKind::Info => theme.text2,
                             };
                             egui::Frame::NONE
-                                .fill(theme.surface2)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(12, 8))
+                                .fill(theme.sheet_bg)
+                                .stroke(Stroke::new(1.0_f32, theme.border2))
+                                .corner_radius(CornerRadius::same(10))
+                                .shadow(egui::epaint::Shadow {
+                                    offset: [0, 8],
+                                    blur: 24,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                                })
+                                .inner_margin(Margin::symmetric(14, 10))
                                 .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(&t.message)
-                                            .size(12.5)
-                                            .color(Color32::WHITE),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        icons::draw_status_dot(ui, 3.8, dot_color);
+                                        ui.label(
+                                            RichText::new(&t.message)
+                                                .size(12.5)
+                                                .color(theme.text),
+                                        );
+                                    });
                                 });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                         }
                     });
                 });

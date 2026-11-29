@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Ui, Vec2, vec2};
 use liteclip_core::{ClipEntry, share, win32};
 
+use crate::icons::{Icon, draw_icon, paint_icon};
 use crate::state::{AppEvent, LiteClipApp, ToastKind};
 use crate::theme::{
-    card_frame, danger_button, format_bytes, format_duration_precise, primary_button, subtle_button,
+    card_frame, danger_button, format_bytes, format_duration_precise, icon_button,
+    icon_label_button, primary_button, semibold, styled_input, subtle_button,
 };
 
 pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui) {
@@ -49,17 +51,13 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
     // Top bar
     if !app.fullscreen_player {
         ui.horizontal(|ui| {
-            if ui.add(subtle_button(&theme, "← Back")).clicked() {
+            if icon_label_button(ui, &theme, Icon::Back, "Back", false).clicked() {
                 close_now = true;
             }
             ui.add_space(6.0);
 
             if app.renaming {
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut app.rename_buf)
-                        .desired_width(280.0)
-                        .font(egui::FontId::proportional(15.0)),
-                );
+                let r = styled_input(ui, &theme, &mut app.rename_buf, "Clip title", false, 280.0);
                 if ui.add(primary_button(&theme, "Save")).clicked()
                     || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
@@ -71,13 +69,8 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                 }
             } else {
                 let title_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(&entry.title)
-                            .size(17.0)
-                            .strong()
-                            .color(theme.text),
-                    )
-                    .sense(Sense::click()),
+                    egui::Label::new(semibold(&entry.title, 18.0, theme.text))
+                        .sense(Sense::click()),
                 );
                 if title_resp.clicked() {
                     app.renaming = true;
@@ -85,10 +78,31 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                 }
                 title_resp.on_hover_text("Click to rename clip");
 
-                let star = if entry.favorite { "★" } else { "☆" };
-                let col = if entry.favorite { theme.gold } else { theme.text3 };
-                if ui
-                    .add(egui::Button::new(RichText::new(star).size(17.0).color(col)).frame(false))
+                let (sr, sresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                let star_icon = if entry.favorite {
+                    Icon::StarFilled
+                } else {
+                    Icon::StarOutline
+                };
+                let col = if entry.favorite {
+                    theme.gold
+                } else if sresp.hovered() {
+                    theme.text
+                } else {
+                    theme.text3
+                };
+                paint_icon(
+                    ui.painter(),
+                    star_icon,
+                    egui::Rect::from_center_size(sr.center(), vec2(15.0, 15.0)),
+                    col,
+                );
+                if sresp
+                    .on_hover_text(if entry.favorite {
+                        "Remove from Favorites"
+                    } else {
+                        "Add to Favorites"
+                    })
                     .clicked()
                 {
                     let _ = app
@@ -99,6 +113,7 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if ui.add(danger_button(&theme, "Delete")).clicked() {
                     do_delete = true;
                 }
@@ -108,16 +123,10 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                 if ui.add(subtle_button(&theme, "Get Link")).clicked() {
                     do_link = true;
                 }
-                if ui
-                    .add(subtle_button(&theme, "Copy for Discord"))
-                    .clicked()
-                {
+                if ui.add(subtle_button(&theme, "Copy for Discord")).clicked() {
                     do_discord = true;
                 }
-                if ui
-                    .add(primary_button(&theme, "Post to Squad"))
-                    .clicked()
-                {
+                if ui.add(primary_button(&theme, "Post to Squad")).clicked() {
                     do_post_squad = true;
                 }
             });
@@ -145,23 +154,13 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
             );
             if let Some(ref link) = entry.link_url {
                 ui.add_space(8.0);
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(format!("🔗 {link}"))
-                                .size(11.5)
-                                .color(theme.accent),
-                        )
-                        .frame(false),
-                    )
-                    .clicked()
-                {
+                if icon_label_button(ui, &theme, Icon::Link, link, false).clicked() {
                     let _ = win32::copy_text_to_clipboard(link);
                     app.push_toast("Copied existing share link!", ToastKind::Success);
                 }
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
     }
 
     // Video canvas + transport bar
@@ -214,8 +213,13 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
     }
 
     ui.horizontal(|ui| {
-        let play_lbl = if app.player.is_playing() { "⏸ Pause" } else { "▶ Play" };
-        if ui.add(subtle_button(&theme, play_lbl)).clicked() {
+        let play_icon = if app.player.is_playing() {
+            Icon::Pause
+        } else {
+            Icon::Play
+        };
+        let play_lbl = if app.player.is_playing() { "Pause" } else { "Play" };
+        if icon_label_button(ui, &theme, play_icon, play_lbl, false).clicked() {
             app.player.toggle_play();
         }
         ui.label(
@@ -228,14 +232,23 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
             .color(theme.text2),
         );
 
-        let slider_w = (ui.available_width() - 210.0).max(120.0);
+        let slider_w = (ui.available_width() - 220.0).max(120.0);
         ui.spacing_mut().slider_width = slider_w;
         let scrub = ui.add(egui::Slider::new(&mut pos, 0.0..=dur).show_value(false));
         if scrub.changed() {
             app.player.seek(pos);
         }
 
-        ui.label(RichText::new("🔊").size(13.0));
+        draw_icon(
+            ui,
+            if app.master_volume <= 0.01 {
+                Icon::SpeakerOff
+            } else {
+                Icon::Speaker
+            },
+            14.0,
+            theme.text2,
+        );
         ui.spacing_mut().slider_width = 75.0;
         if ui
             .add(egui::Slider::new(&mut app.master_volume, 0.0..=1.0).show_value(false))
@@ -244,8 +257,8 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
             app.player.set_master_volume(app.master_volume);
         }
 
-        let fs_lbl = if app.fullscreen_player { "Exit Full" } else { "Expand" };
-        if ui.add(subtle_button(&theme, fs_lbl)).clicked() {
+        let fs_lbl = if app.fullscreen_player { "Exit" } else { "Expand" };
+        if icon_label_button(ui, &theme, Icon::Expand, fs_lbl, false).clicked() {
             app.fullscreen_player = !app.fullscreen_player;
         }
     });
@@ -493,10 +506,18 @@ pub fn draw_editor_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut Ui)
                                                     );
                                                 });
                                                 ui.horizontal(|ui| {
-                                                    let ml = if muted { "🔇" } else { "🔊" };
-                                                    if ui
-                                                        .add(subtle_button(&theme, ml))
-                                                        .clicked()
+                                                    let m_icon = if muted {
+                                                        Icon::SpeakerOff
+                                                    } else {
+                                                        Icon::Speaker
+                                                    };
+                                                    if icon_button(
+                                                        ui,
+                                                        &theme,
+                                                        m_icon,
+                                                        if muted { "Unmute track" } else { "Mute track" },
+                                                    )
+                                                    .clicked()
                                                     {
                                                         muted = !muted;
                                                         mix_changed = true;

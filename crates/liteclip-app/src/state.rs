@@ -31,8 +31,13 @@ pub enum NavTab {
     Favorites,
     Friends,
     Squads,
-    ChatVoice,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SquadSection {
+    Clips,
+    Channel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,6 +384,7 @@ pub struct LiteClipApp {
 
     pub squads: Vec<Squad>,
     pub active_squad_id: Option<String>,
+    pub squad_section: SquadSection,
     pub squad_details: HashMap<String, SquadDetail>,
     pub active_album_id: Option<String>,
     pub squad_clips: HashMap<String, Vec<SquadClip>>,
@@ -558,6 +564,7 @@ impl LiteClipApp {
             invite_member_username: String::new(),
             squads: Vec::new(),
             active_squad_id: None,
+            squad_section: SquadSection::Clips,
             squad_details: HashMap::new(),
             active_album_id: None,
             squad_clips: HashMap::new(),
@@ -623,8 +630,6 @@ impl LiteClipApp {
             app.bootstrap_authenticated_session();
         } else if !app.cfg.username.is_empty() {
             app.auth_username = app.cfg.username.clone();
-        } else if !app.cfg.squad_name.is_empty() {
-            app.auth_username = app.cfg.squad_name.clone();
         }
 
         app
@@ -852,6 +857,19 @@ impl LiteClipApp {
         if self.auth_busy {
             return;
         }
+        let username = self.auth_username.trim().to_string();
+        let display_name = self.auth_display_name.trim().to_string();
+        let password = self.auth_password.clone();
+
+        if username.len() < 2 {
+            self.auth_error = Some("Username must be at least 2 characters.".into());
+            return;
+        }
+        if password.len() < 4 {
+            self.auth_error = Some("Password must be at least 4 characters.".into());
+            return;
+        }
+
         self.auth_busy = true;
         self.auth_error = None;
         self.client.set_base_url(self.cfg.server_url.clone());
@@ -859,9 +877,6 @@ impl LiteClipApp {
         let client = self.client.clone();
         let tx = self.tx.clone();
         let register = self.auth_register_mode;
-        let username = self.auth_username.trim().to_string();
-        let display_name = self.auth_display_name.trim().to_string();
-        let password = self.auth_password.clone();
         let accent = self.cfg.accent.clone();
 
         self.rt.spawn(async move {
@@ -884,7 +899,9 @@ impl LiteClipApp {
                     let _ = tx.send(AppEvent::AuthSuccess(auth));
                 }
                 Err(e) => {
-                    let _ = tx.send(AppEvent::AuthError(e.to_string()));
+                    let _ = tx.send(AppEvent::AuthError(crate::theme::humanize_error(
+                        &e.to_string(),
+                    )));
                 }
             }
         });
@@ -1129,6 +1146,7 @@ impl LiteClipApp {
     pub fn select_channel(&mut self, channel_id: String, is_dm: bool) {
         self.active_channel_id = Some(channel_id.clone());
         self.active_channel_is_dm = is_dm;
+        self.squad_section = SquadSection::Channel;
         let client = self.client.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -1847,7 +1865,18 @@ impl LiteClipApp {
                     if self.active_channel_id.is_none()
                         && let Some(ch) = detail.channels.iter().find(|c| c.kind == ChannelKind::Text)
                     {
-                        self.select_channel(ch.id.clone(), false);
+                        let cid = ch.id.clone();
+                        self.active_channel_id = Some(cid.clone());
+                        self.active_channel_is_dm = false;
+                        let client = self.client.clone();
+                        let tx = self.tx.clone();
+                        self.rt.spawn(async move {
+                            let res = client
+                                .list_messages(&cid, None, Some(80))
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = tx.send(AppEvent::ChannelMessagesLoaded(cid, res));
+                        });
                     }
                     if !self.squads.iter().any(|s| s.id == sid) {
                         self.squads.push(detail.squad.clone());
@@ -1918,7 +1947,7 @@ impl LiteClipApp {
             }
             AppEvent::DmOpenedAndCall(res) => match res {
                 Ok((dm, start_call)) => {
-                    self.nav = NavTab::ChatVoice;
+                    self.nav = NavTab::Squads;
                     let peer_name = dm.peer.display_name.clone();
                     let cid = dm.channel_id.clone();
                     self.select_channel(cid.clone(), true);
