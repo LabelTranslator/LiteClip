@@ -1,19 +1,31 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod icons;
+mod backend;
+mod bridge;
 mod recorder;
-mod state;
-mod theme;
 mod tray;
-mod views;
+mod webview_host;
 
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use liteclip_core::{Config, Ffmpeg, Library, VoiceTrackRecorder, clock, updater, win32};
 use liteclip_net::{SquadClient, VoiceEngine};
+use tao::dpi::{LogicalSize, PhysicalPosition};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
+use tao::window::{Fullscreen, Icon as WindowIcon, Window, WindowBuilder};
+use wry::{WebContext, WebView};
 
-use crate::state::{LiteClipApp, NavTab, ToastKind};
+use crate::backend::{AppBackend, UserEvent};
+use crate::tray::{HotkeyController, TrayAction, TrayController};
+
+struct ActiveWindow {
+    window: Window,
+    webview: WebView,
+    closing_flush: bool,
+}
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -33,8 +45,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // When a friend downloads LiteClip.exe and runs it from Downloads/Desktop, cleanly install it
-    // into %LOCALAPPDATA%\Programs\LiteClip\LiteClip.exe (stripping Mark-of-the-Web, creating Start Menu
-    // shortcut, enabling autostart on first install) and launch the installed copy.
+    // into %LOCALAPPDATA%\Programs\LiteClip\LiteClip.exe and launch the installed copy.
     let portable = args.iter().any(|a| a == "--portable" || a == "--no-install");
     #[cfg(all(windows, not(debug_assertions)))]
     if !portable && !updater::is_dev_target_build() && !updater::is_installed_copy() {
@@ -56,41 +67,366 @@ fn main() -> anyhow::Result<()> {
         .iter()
         .any(|a| a == "--minimized" || a == "--tray" || a == "--autostart");
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("LiteClip")
-        .with_inner_size([1240.0, 800.0])
-        .with_min_inner_size([880.0, 560.0])
-        .with_visible(!start_minimized);
+    let ui_dir = webview_host::extract_ui_bundle()?;
 
-    if let Some(icon) = load_window_icon() {
-        viewport = viewport.with_icon(Arc::new(icon));
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    // Lightweight background heartbeat so tray clicks, global hotkeys, wake signals,
+    // push-to-talk, and recorder health keep polling even when the window is closed to tray.
+    let tick_proxy = proxy.clone();
+    std::thread::Builder::new()
+        .name("liteclip-tick".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(120));
+            if tick_proxy.send_event(UserEvent::Tick).is_err() {
+                break;
+            }
+        })
+        .ok();
+
+    let backend = AppBackend::new(proxy.clone());
+    let init_cfg = backend.cfg.lock().clone();
+    let mut tray_ctrl = TrayController::new(&init_cfg, false);
+    let (mut hotkey_ctrl, hk_errors) = HotkeyController::new(&init_cfg.hotkeys);
+    if !hk_errors.is_empty() {
+        tracing::warn!("Hotkey registration issues: {}", hk_errors.join("; "));
     }
 
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Glow,
-        ..Default::default()
+    let wv_data_dir = Config::local_dir().join("WebView2");
+    let _ = std::fs::create_dir_all(&wv_data_dir);
+    let mut web_context = WebContext::new(Some(wv_data_dir));
+
+    let mut active: Option<ActiveWindow> = if start_minimized {
+        None
+    } else {
+        open_app_window(
+            &event_loop,
+            &backend,
+            &mut web_context,
+            &ui_dir,
+            None,
+            proxy.clone(),
+        )
+        .ok()
     };
 
-    eframe::run_native(
-        "LiteClip",
-        options,
-        Box::new(move |cc| {
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            theme::install_fonts(&cc.egui_ctx);
-            let app = LiteClipApp::new(start_minimized, just_updated);
-            app.theme.apply(&cc.egui_ctx);
-            apply_dark_titlebar(cc);
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
+    if just_updated {
+        backend.toast(
+            format!("Updated to LiteClip v{}", updater::APP_VERSION),
+            "success",
+        );
+    }
 
-    Ok(())
+    let mut last_status_check = Instant::now();
+    let mut last_rec_sig = String::new();
+    let mut last_voice_sig = String::new();
+    let mut ptt_was_down = false;
+
+    event_loop.run(move |event, event_loop_target, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                // Flush pending auto-trim / audio mix on close, then destroy WebView2 so gaming RAM drops to ~20 MB.
+                if let Some(ref mut aw) = active {
+                    if !aw.closing_flush {
+                        aw.closing_flush = true;
+                        let _ = aw.webview.evaluate_script(
+                            "window.__onWindowClosing && window.__onWindowClosing();",
+                        );
+                        let p = proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(120));
+                            let _ = p.send_event(UserEvent::CloseWindowNow);
+                        });
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::CloseWindowNow) => {
+                // Destroying WebView2 exits the Edge renderer processes and returns their RAM while gaming.
+                if let Some(aw) = active.take() {
+                    drop(aw);
+                }
+                backend.library.clear_previews();
+                let cfg = backend.cfg.lock().clone();
+                hotkey_ctrl.register_all(&cfg.hotkeys);
+            }
+
+            Event::UserEvent(UserEvent::ShowWindow(view)) => {
+                if let Some(ref aw) = active {
+                    aw.window.set_minimized(false);
+                    aw.window.set_visible(true);
+                    aw.window.set_focus();
+                    if let Some(v) = view {
+                        backend.send_event("navigate", serde_json::json!({ "view": v }));
+                    }
+                } else {
+                    match open_app_window(
+                        event_loop_target,
+                        &backend,
+                        &mut web_context,
+                        &ui_dir,
+                        view.as_deref(),
+                        proxy.clone(),
+                    ) {
+                        Ok(aw) => active = Some(aw),
+                        Err(e) => tracing::error!("Failed to open LiteClip window: {e:#}"),
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::EvalJs(js)) => {
+                if let Some(ref aw) = active {
+                    let _ = aw.webview.evaluate_script(&js);
+                }
+            }
+
+            Event::UserEvent(UserEvent::IpcMessage(raw)) => {
+                bridge::handle_ipc_message(Arc::clone(&backend), raw);
+            }
+
+            Event::UserEvent(UserEvent::DroppedFiles(paths)) => {
+                bridge::handle_dropped_files(Arc::clone(&backend), paths);
+            }
+
+            Event::UserEvent(UserEvent::RemapClipsFolder(folder)) => {
+                if let Some(ref aw) = active {
+                    webview_host::remap_clips_folder(&aw.webview, &folder);
+                }
+            }
+
+            Event::UserEvent(UserEvent::SetFullscreen(on)) => {
+                if let Some(ref aw) = active {
+                    aw.window.set_fullscreen(if on {
+                        Some(Fullscreen::Borderless(None))
+                    } else {
+                        None
+                    });
+                }
+            }
+
+            Event::UserEvent(UserEvent::SetHotkeyCapture(capturing)) => {
+                if capturing {
+                    hotkey_ctrl.unregister_all();
+                } else {
+                    let cfg = backend.cfg.lock().clone();
+                    hotkey_ctrl.register_all(&cfg.hotkeys);
+                }
+            }
+
+            Event::UserEvent(UserEvent::SettingsApplied {
+                hotkeys_changed,
+                accent_changed,
+            }) => {
+                let cfg = backend.cfg.lock().clone();
+                if hotkeys_changed {
+                    let errs = hotkey_ctrl.register_all(&cfg.hotkeys);
+                    for err in errs {
+                        backend.toast(err, "error");
+                    }
+                }
+                if hotkeys_changed || accent_changed {
+                    let exe = backend.ffmpeg_exe.lock().clone();
+                    let rec = backend.recorder.lock();
+                    let paused = rec.is_paused();
+                    let status = rec.status_text(&cfg, exe.as_ref());
+                    drop(rec);
+                    tray_ctrl.rebuild(&cfg, paused, &status);
+                }
+            }
+
+            Event::UserEvent(UserEvent::QuitForUpdate(exe_path)) => {
+                if let Some(aw) = active.take() {
+                    drop(aw);
+                }
+                backend.voice.leave_room();
+                backend.disconnect_ws();
+                backend.recorder.lock().stop();
+                hotkey_ctrl.unregister_all();
+                let _ = std::process::Command::new(&exe_path)
+                    .arg("--updated")
+                    .spawn();
+                *control_flow = ControlFlow::Exit;
+            }
+
+            Event::UserEvent(UserEvent::Tick) => {
+                // 1. Single-instance wake signal (user double-clicked LiteClip shortcut)
+                if win32::poll_show_window_event() {
+                    let _ = proxy.send_event(UserEvent::ShowWindow(None));
+                }
+
+                // 2. System tray icon & menu actions
+                for action in tray_ctrl.poll_actions() {
+                    match action {
+                        TrayAction::OpenWindow => {
+                            let _ = proxy.send_event(UserEvent::ShowWindow(None));
+                        }
+                        TrayAction::OpenSettings => {
+                            let _ = proxy.send_event(UserEvent::ShowWindow(Some("settings".into())));
+                        }
+                        TrayAction::TogglePause => {
+                            let cfg = backend.cfg.lock().clone();
+                            let exe = backend.ffmpeg_exe.lock().clone();
+                            let mut rec = backend.recorder.lock();
+                            let next = !rec.is_paused();
+                            rec.set_paused(next, &cfg, exe.as_ref());
+                            let status = rec.status_text(&cfg, exe.as_ref());
+                            drop(rec);
+                            tray_ctrl.update_status(&cfg, next, &status);
+                            backend.emit_state();
+                        }
+                        TrayAction::SaveHotkey(idx) => {
+                            backend.trigger_save_hotkey(idx);
+                        }
+                        TrayAction::Exit => {
+                            if let Some(aw) = active.take() {
+                                drop(aw);
+                            }
+                            backend.voice.leave_room();
+                            backend.disconnect_ws();
+                            backend.recorder.lock().stop();
+                            hotkey_ctrl.unregister_all();
+                            *control_flow = ControlFlow::Exit;
+                            return;
+                        }
+                    }
+                }
+
+                // 3. Global clip hotkeys
+                for idx in hotkey_ctrl.poll_triggered() {
+                    backend.trigger_save_hotkey(idx);
+                }
+
+                // 4. Push-to-Talk key polling when in a voice call
+                {
+                    let cfg = backend.cfg.lock();
+                    if cfg.voice_push_to_talk && backend.voice.status().connected {
+                        let down = win32::parse_hotkey(&cfg.voice_ptt_key)
+                            .is_some_and(|(_, vk)| win32::is_vk_down(vk));
+                        if down != ptt_was_down {
+                            ptt_was_down = down;
+                            backend.voice.set_ptt_active(down);
+                        }
+                    } else if ptt_was_down {
+                        ptt_was_down = false;
+                        backend.voice.set_ptt_active(false);
+                    }
+                }
+
+                // 5. Periodic recorder health, tray status sync, and live voice speaking state
+                if last_status_check.elapsed() >= Duration::from_millis(500) {
+                    last_status_check = Instant::now();
+                    let cfg = backend.cfg.lock().clone();
+                    let exe = backend.ffmpeg_exe.lock().clone();
+                    let rec = backend.recorder.lock();
+                    rec.check_stall();
+                    let paused = rec.is_paused();
+                    let rec_state = rec.recording_state(exe.as_ref());
+                    let status_text = rec.status_text(&cfg, exe.as_ref());
+                    drop(rec);
+                    tray_ctrl.update_status(&cfg, paused, &status_text);
+
+                    let sig = format!("{rec_state}|{status_text}");
+                    if sig != last_rec_sig {
+                        last_rec_sig = sig;
+                        if active.is_some() {
+                            backend.emit_state();
+                        }
+                    }
+
+                    // Push voice speaking/ping updates while connected and window is open
+                    if active.is_some() && backend.voice.status().connected {
+                        let vs = backend.voice_status_json();
+                        let vsig = vs.to_string();
+                        if vsig != last_voice_sig {
+                            last_voice_sig = vsig;
+                            backend.send_event("voiceState", vs);
+                        }
+                    } else if !last_voice_sig.is_empty() {
+                        last_voice_sig.clear();
+                    }
+                }
+            }
+
+            _ => {}
+        }
+    });
+}
+
+fn open_app_window(
+    target: &EventLoopWindowTarget<UserEvent>,
+    backend: &Arc<AppBackend>,
+    web_context: &mut WebContext,
+    ui_dir: &Path,
+    start_view: Option<&str>,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) -> anyhow::Result<ActiveWindow> {
+    let mut wb = WindowBuilder::new()
+        .with_title("LiteClip")
+        .with_inner_size(LogicalSize::new(1280.0, 820.0))
+        .with_min_inner_size(LogicalSize::new(900.0, 600.0))
+        .with_visible(true);
+
+    if let Some(icon) = load_window_icon() {
+        wb = wb.with_window_icon(Some(icon));
+    }
+
+    #[cfg(windows)]
+    {
+        wb = wb.with_theme(Some(tao::window::Theme::Dark));
+    }
+
+    let window = wb.build(target)?;
+
+    // Center on primary monitor (matches LibraryWindow.cs StartPosition.CenterScreen)
+    if let Some(mon) = window.primary_monitor().or_else(|| window.current_monitor()) {
+        let mon_size = mon.size();
+        let mon_pos = mon.position();
+        let win_size = window.outer_size();
+        let x = mon_pos.x + ((mon_size.width as i32 - win_size.width as i32) / 2).max(0);
+        let y = mon_pos.y + ((mon_size.height as i32 - win_size.height as i32) / 2).max(0);
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        win32::dark_title_bar(window.hwnd());
+    }
+
+    let cfg = backend.cfg.lock().clone();
+    let webview = webview_host::build_webview(
+        &window,
+        web_context,
+        ui_dir,
+        &cfg.clips_folder,
+        backend.library.thumb_dir(),
+        backend.library.preview_dir(),
+        start_view,
+        proxy,
+    )?;
+
+    Ok(ActiveWindow {
+        window,
+        webview,
+        closing_flush: false,
+    })
+}
+
+fn load_window_icon() -> Option<WindowIcon> {
+    let bytes = include_bytes!("../../../assets/LiteClip.ico");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    WindowIcon::from_rgba(img.into_raw(), w, h).ok()
 }
 
 /// Automated headless startup & diagnostics check (verifies Config, FFmpeg, Library, VoiceEngine,
-/// live Mac mini server health, and low memory footprint without requiring a display session).
+/// embedded UI assets, live Mac mini server health, and low memory footprint).
 fn run_smoke_test() -> anyhow::Result<()> {
     let cfg = Config::load();
     let ffmpeg = Ffmpeg::find(&cfg);
@@ -107,6 +443,7 @@ fn run_smoke_test() -> anyhow::Result<()> {
     let in_devs = VoiceEngine::list_input_devices();
     let out_devs = VoiceEngine::list_output_devices();
 
+    let ui_dir = webview_host::extract_ui_bundle()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -116,7 +453,14 @@ fn run_smoke_test() -> anyhow::Result<()> {
     let ram_mb = win32::process_memory_mb();
     let st = voice.status();
     println!("LITECLIP_SMOKE_OK");
-    println!("  version: {} (Rust Native)", updater::APP_VERSION);
+    println!("  version: {} (Rust WebView2)", updater::APP_VERSION);
+    println!("  ui_bundle: {} (index={}, css={}, js={}, social={})",
+        ui_dir.display(),
+        webview_host::UI_INDEX_HTML.len(),
+        webview_host::UI_APP_CSS.len(),
+        webview_host::UI_APP_JS.len(),
+        webview_host::UI_SOCIAL_JS.len(),
+    );
     println!("  clips_folder: {}", cfg.clips_folder.display());
     println!("  clips_indexed: {}", clips.len());
     println!(
@@ -142,177 +486,4 @@ fn run_smoke_test() -> anyhow::Result<()> {
     }
     println!("  process_ram_mb: {:.1}", ram_mb);
     Ok(())
-}
-
-fn load_window_icon() -> Option<egui::IconData> {
-    let bytes = include_bytes!("../../../assets/LiteClip.ico");
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let (w, h) = img.dimensions();
-    Some(egui::IconData {
-        rgba: img.into_raw(),
-        width: w,
-        height: h,
-    })
-}
-
-fn apply_dark_titlebar(_cc: &eframe::CreationContext<'_>) {
-    #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(wh) = _cc.window_handle()
-            && let RawWindowHandle::Win32(h) = wh.as_raw()
-        {
-            win32::dark_title_bar(h.hwnd.get());
-        }
-    }
-}
-
-impl eframe::App for LiteClipApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept window X button -> hide cleanly to tray (freeing video textures/players for minimal gaming RAM!)
-        if ctx.input(|i| i.viewport().close_requested()) && !self.should_exit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hidden_to_tray = true;
-            self.close_local_clip();
-            self.close_squad_clip();
-            self.tex_cache.clear();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-
-        // Poll background events, hotkeys, tray icon, and push-to-talk
-        self.poll_background_events(ctx);
-
-        // Keep polling hotkeys/tray gently even when hidden in system tray (low CPU wakeups)
-        if self.hidden_to_tray {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            return;
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
-
-        // Upload any newly decoded video frames to GPU
-        self.sync_video_texture(ctx);
-
-        let theme = self.theme;
-
-        // Left Sidebar (hidden only when local clip player is fullscreen)
-        if !self.fullscreen_player {
-            egui::SidePanel::left("liteclip_sidebar")
-                .exact_width(232.0)
-                .resizable(false)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(theme.bg_side)
-                        .stroke(Stroke::new(1.0_f32, theme.border))
-                        .inner_margin(Margin::symmetric(12, 14)),
-                )
-                .show(ctx, |ui| {
-                    views::sidebar::draw_sidebar(self, ui);
-                });
-        }
-
-        // Active job progress bar at bottom if encoding/uploading/importing
-        if let Some(ref label) = self.busy_label.clone() {
-            egui::TopBottomPanel::bottom("busy_bar")
-                .frame(
-                    egui::Frame::NONE
-                        .fill(theme.bg_side)
-                        .stroke(Stroke::new(1.0_f32, theme.border))
-                        .inner_margin(Margin::symmetric(18, 10)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(theme::semibold(label, 12.5, theme.text));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::ProgressBar::new(self.busy_progress.clamp(0.0, 1.0))
-                                    .desired_width(220.0)
-                                    .show_percentage(),
-                            );
-                        });
-                    });
-                });
-        }
-
-        // Main Workspace Area
-        let workspace_margin = if self.nav == NavTab::Squads && self.me.is_some() && self.selected_clip_id.is_none() {
-            Margin::same(16)
-        } else {
-            Margin::symmetric(24, 20)
-        };
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme.bg)
-                    .inner_margin(workspace_margin),
-            )
-            .show(ctx, |ui| {
-                if self.selected_clip_id.is_some() {
-                    views::editor::draw_editor_view(self, ctx, ui);
-                } else {
-                    match self.nav {
-                        NavTab::Clips | NavTab::Favorites => {
-                            views::clips::draw_clips_view(self, ctx, ui);
-                        }
-                        NavTab::Friends => {
-                            views::friends::draw_friends_view(self, ui);
-                        }
-                        NavTab::Squads => {
-                            views::squads::draw_squads_view(self, ctx, ui);
-                        }
-                        NavTab::Settings => {
-                            views::settings::draw_settings_view(self, ctx, ui);
-                        }
-                    }
-                }
-            });
-
-        // Global Post-to-Squad Sheet (reachable from both Clips & Editor)
-        views::squads::draw_post_clip_modal(self, ctx);
-
-        // Floating Toast Notifications (bottom-right, elevated macOS glass pill)
-        if !self.toasts.is_empty() {
-            egui::Area::new(egui::Id::new("liteclip_toasts"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, [-20.0, -20.0])
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    ui.vertical(|ui| {
-                        for t in &self.toasts {
-                            let dot_color = match t.kind {
-                                ToastKind::Success => theme.green,
-                                ToastKind::Error => theme.red,
-                                ToastKind::Info => theme.text2,
-                            };
-                            egui::Frame::NONE
-                                .fill(theme.sheet_bg)
-                                .stroke(Stroke::new(1.0_f32, theme.border2))
-                                .corner_radius(CornerRadius::same(10))
-                                .shadow(egui::epaint::Shadow {
-                                    offset: [0, 8],
-                                    blur: 24,
-                                    spread: 0,
-                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
-                                })
-                                .inner_margin(Margin::symmetric(14, 10))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        icons::draw_status_dot(ui, 3.8, dot_color);
-                                        ui.label(
-                                            RichText::new(&t.message)
-                                                .size(12.5)
-                                                .color(theme.text),
-                                        );
-                                    });
-                                });
-                            ui.add_space(6.0);
-                        }
-                    });
-                });
-        }
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.shutdown();
-    }
 }

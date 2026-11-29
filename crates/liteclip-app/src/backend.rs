@@ -1,0 +1,898 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use liteclip_core::{
+    ClipEntry, Config, Ffmpeg, Library, MedalClip, TimelineData, clock, medal, updater, win32,
+};
+use liteclip_net::{SquadClient, VoiceEngine, WsHandle, WsIncoming};
+use liteclip_protocol::{ServerEvent, UserPublic, VoiceRoomState};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tao::event_loop::EventLoopProxy;
+
+use crate::recorder::RecorderController;
+
+#[derive(Debug)]
+pub enum UserEvent {
+    EvalJs(String),
+    IpcMessage(String),
+    DroppedFiles(Vec<PathBuf>),
+    RemapClipsFolder(PathBuf),
+    SetFullscreen(bool),
+    SetHotkeyCapture(bool),
+    SettingsApplied {
+        hotkeys_changed: bool,
+        accent_changed: bool,
+    },
+    ShowWindow(Option<String>),
+    CloseWindowNow,
+    QuitForUpdate(PathBuf),
+    Tick,
+}
+
+#[derive(Debug, Clone)]
+pub struct MedalJobStatus {
+    pub percent: i32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateBanner {
+    pub version: String,
+    pub size: u64,
+    pub installing: bool,
+    pub progress_text: String,
+}
+
+pub struct AppBackend {
+    pub cfg: Mutex<Config>,
+    pub library: Arc<Library>,
+    pub recorder: Mutex<RecorderController>,
+    pub ffmpeg_exe: Mutex<Option<PathBuf>>,
+    pub ffmpeg_downloading: AtomicBool,
+    pub client: SquadClient,
+    pub voice: Arc<VoiceEngine>,
+    pub rt: tokio::runtime::Runtime,
+    pub proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
+
+    // Auth / Social live state
+    pub me: Mutex<Option<UserPublic>>,
+    pub ws_handle: Mutex<Option<WsHandle>>,
+    pub ws_connected: AtomicBool,
+    pub voice_rooms: Mutex<HashMap<String, VoiceRoomState>>,
+    pub active_voice_label: Mutex<Option<String>>,
+    pub active_voice_squad_id: Mutex<Option<String>>,
+
+    // Medal background import state
+    pub medal_scan_cache: Mutex<Option<Vec<MedalClip>>>,
+    pub medal_job: Mutex<Option<MedalJobStatus>>,
+    pub medal_cancel: Arc<AtomicBool>,
+
+    // Progress deduplication + Auto-updater
+    pub last_progress: Mutex<HashMap<String, String>>,
+    pub update_banner: Mutex<Option<UpdateBanner>>,
+}
+
+impl AppBackend {
+    pub fn new(proxy: EventLoopProxy<UserEvent>) -> Arc<Self> {
+        let cfg = Config::load();
+        let ffmpeg = Ffmpeg::find(&cfg);
+        let library = Arc::new(Library::new());
+        library.set_ffmpeg(ffmpeg.clone());
+
+        let mut recorder = RecorderController::new(cfg.buffer_seconds() + 15);
+        if ffmpeg.is_some() {
+            recorder.start(&cfg, ffmpeg.as_ref());
+        }
+
+        let voice_tracks = recorder.voice_tracks();
+        let vt_cb = Arc::clone(&voice_tracks);
+        let voice = Arc::new(VoiceEngine::new(
+            Arc::new(clock::now),
+            Some(Arc::new(move |name: &str, pcm: &[i16], qpc: i64| {
+                vt_cb.push_speaker_pcm(name, pcm, qpc);
+            })),
+        ));
+        apply_voice_config(&voice, &cfg);
+
+        let token = (!cfg.auth_token.trim().is_empty()).then(|| cfg.auth_token.clone());
+        let client = SquadClient::new(cfg.server_url.clone(), token);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let backend = Arc::new(Self {
+            cfg: Mutex::new(cfg),
+            library,
+            recorder: Mutex::new(recorder),
+            ffmpeg_exe: Mutex::new(ffmpeg),
+            ffmpeg_downloading: AtomicBool::new(false),
+            client,
+            voice,
+            rt,
+            proxy: Mutex::new(Some(proxy)),
+            me: Mutex::new(None),
+            ws_handle: Mutex::new(None),
+            ws_connected: AtomicBool::new(false),
+            voice_rooms: Mutex::new(HashMap::new()),
+            active_voice_label: Mutex::new(None),
+            active_voice_squad_id: Mutex::new(None),
+            medal_scan_cache: Mutex::new(None),
+            medal_job: Mutex::new(None),
+            medal_cancel: Arc::new(AtomicBool::new(false)),
+            last_progress: Mutex::new(HashMap::new()),
+            update_banner: Mutex::new(None),
+        });
+
+        // Wire thumbnail-ready callback -> live `clipUpdated` push to UI.
+        let b_thumb = Arc::downgrade(&backend);
+        backend.library.set_on_clip_updated(move |entry| {
+            if let Some(b) = b_thumb.upgrade() {
+                b.send_event("clipUpdated", clip_to_json(&entry));
+            }
+        });
+
+        // Bootstrap FFmpeg in the background if missing on first run.
+        if backend.ffmpeg_exe.lock().is_none() {
+            backend.spawn_ffmpeg_bootstrap();
+        }
+
+        // Restore saved session if token exists.
+        if backend.client.token().is_some() {
+            backend.spawn_restore_session();
+        }
+
+        // Check GitHub for newer releases in the background.
+        backend.spawn_update_check(false);
+
+        // Clean stale Discord/share temp files (>3 days).
+        std::thread::spawn(liteclip_core::share::clean_old);
+
+        backend
+    }
+
+    pub fn send_js(&self, js: String) {
+        if let Some(ref p) = *self.proxy.lock() {
+            let _ = p.send_event(UserEvent::EvalJs(js));
+        }
+    }
+
+    pub fn send_host_payload(&self, payload: &Value) {
+        if let Ok(json_str) = serde_json::to_string(payload) {
+            // Escape U+2028/U+2029 so JS string/literal evaluation is always valid.
+            let safe = json_str
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
+            self.send_js(format!(
+                "window.__lcDispatch && window.__lcDispatch({safe});"
+            ));
+        }
+    }
+
+    pub fn send_event(&self, event: &str, data: Value) {
+        self.send_host_payload(&json!({ "event": event, "data": data }));
+    }
+
+    pub fn send_reply_ok(&self, id: u64, result: Value) {
+        self.send_host_payload(&json!({ "id": id, "ok": true, "result": result }));
+    }
+
+    pub fn send_reply_err(&self, id: u64, error: impl Into<String>) {
+        self.send_host_payload(&json!({ "id": id, "ok": false, "error": error.into() }));
+    }
+
+    pub fn toast(&self, text: impl Into<String>, kind: &str) {
+        self.send_event("toast", json!({ "text": text.into(), "kind": kind }));
+    }
+
+    pub fn send_progress(&self, task: &str, id: Option<&str>, percent: f64, text: &str) {
+        let pct = if percent < 0.0 {
+            -1
+        } else {
+            percent.clamp(0.0, 100.0) as i32
+        };
+        let key = format!("{task}|{}", id.unwrap_or(""));
+        let val = format!("{pct}|{text}");
+        {
+            let mut map = self.last_progress.lock();
+            if map.get(&key).is_some_and(|prev| prev == &val) {
+                return;
+            }
+            map.insert(key, val);
+        }
+        self.send_event(
+            "progress",
+            json!({
+                "task": task,
+                "id": id,
+                "percent": pct,
+                "text": text,
+            }),
+        );
+    }
+
+    pub fn emit_state(&self) {
+        self.send_event("state", self.state_json());
+    }
+
+    pub fn state_json(&self) -> Value {
+        let cfg = self.cfg.lock().clone();
+        let ffmpeg = self.ffmpeg_exe.lock().clone();
+        let ffmpeg_dl = self.ffmpeg_downloading.load(Ordering::Relaxed);
+        let rec = self.recorder.lock();
+
+        let (rec_state, rec_text) = if ffmpeg_dl {
+            ("starting", "Downloading FFmpeg…".to_string())
+        } else {
+            (
+                rec.recording_state(ffmpeg.as_ref()),
+                rec.status_text(&cfg, ffmpeg.as_ref()),
+            )
+        };
+        let encoder = rec.encoder_vendor(&cfg);
+        drop(rec);
+
+        let used_bytes = self.library.auto_deletable_bytes(&cfg);
+        let cap_bytes = (cfg.max_storage_gb.max(1) as u64) * 1_073_741_824u64;
+        let refresh_hz = win32::max_refresh_rate();
+        let match_fps = Config::match_monitor(refresh_hz);
+        let disp_height = win32::display_height_for(cfg.monitor);
+
+        let medal = self
+            .medal_job
+            .lock()
+            .as_ref()
+            .map(|m| json!({ "percent": m.percent, "text": m.text }));
+
+        let squad_sync = if !cfg.discord {
+            json!({ "state": "off", "text": "Turn on Separate Discord audio first", "peers": [] })
+        } else if !cfg.squad_sync {
+            json!({ "state": "off", "text": "Single Discord track active", "peers": [] })
+        } else if cfg.squad_code.trim().is_empty() {
+            json!({
+                "state": "needs_code",
+                "text": "Enter or generate a shared Squad code so friends running LiteClip can sync",
+                "peers": []
+            })
+        } else {
+            json!({
+                "state": "connected",
+                "text": format!("Ready · Squad code {}", cfg.squad_code),
+                "peers": []
+            })
+        };
+
+        let me = self.me.lock().clone();
+        let update = self.update_banner.lock().as_ref().map(|u| {
+            json!({
+                "version": u.version,
+                "size": u.size,
+                "installing": u.installing,
+                "progressText": u.progress_text,
+            })
+        });
+
+        json!({
+            "version": updater::APP_VERSION,
+            "recording": {
+                "state": rec_state,
+                "text": rec_text,
+            },
+            "encoder": encoder,
+            "storage": {
+                "usedBytes": used_bytes,
+                "capBytes": cap_bytes,
+            },
+            "settings": settings_to_json(&cfg),
+            "medal": medal,
+            "squad": squad_sync,
+            "display": {
+                "refreshHz": refresh_hz,
+                "matchFps": match_fps,
+                "height": disp_height,
+            },
+            "account": me,
+            "wsConnected": self.ws_connected.load(Ordering::Relaxed),
+            "voice": self.voice_status_json(),
+            "update": update,
+            "ramMb": (win32::process_memory_mb() * 10.0).round() / 10.0,
+        })
+    }
+
+    pub fn voice_status_json(&self) -> Value {
+        let st = self.voice.status();
+        let label = self.active_voice_label.lock().clone();
+        let squad_id = self.active_voice_squad_id.lock().clone();
+        let rooms: Vec<VoiceRoomState> = self.voice_rooms.lock().values().cloned().collect();
+        json!({
+            "connected": st.connected,
+            "channelId": st.channel_id,
+            "channelLabel": label,
+            "squadId": squad_id,
+            "muted": st.muted,
+            "deafened": st.deafened,
+            "speaking": st.local_speaking,
+            "pingMs": st.ping_ms.unwrap_or(0),
+            "transport": format!("{:?}", st.transport),
+            "peers": st.peers.iter().map(|p| json!({
+                "userId": p.user_id,
+                "username": p.username,
+                "displayName": p.display_name,
+                "avatarColor": p.avatar_color,
+                "speakerId": p.speaker_id,
+                "muted": p.remote_muted,
+                "deafened": p.remote_deafened,
+                "speaking": p.speaking,
+                "localVolume": p.volume,
+                "localMuted": p.local_muted,
+            })).collect::<Vec<_>>(),
+            "rooms": rooms,
+        })
+    }
+
+    pub fn spawn_ffmpeg_bootstrap(self: &Arc<Self>) {
+        if self.ffmpeg_downloading.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let b = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("liteclip-ffmpeg-init".into())
+            .spawn(move || {
+                let b_prog = Arc::clone(&b);
+                let res = Ffmpeg::download_bundled(&move |msg, frac| {
+                    b_prog.send_progress("ffmpeg", None, (frac * 100.0) as f64, msg);
+                });
+                b.ffmpeg_downloading.store(false, Ordering::Release);
+                match res {
+                    Ok(exe) => {
+                        *b.ffmpeg_exe.lock() = Some(exe.clone());
+                        b.library.set_ffmpeg(Some(exe.clone()));
+                        let cfg = b.cfg.lock().clone();
+                        b.recorder.lock().start(&cfg, Some(&exe));
+                        b.emit_state();
+                        b.toast("FFmpeg ready — recording active", "success");
+                    }
+                    Err(e) => {
+                        tracing::error!("FFmpeg auto-download failed: {e:#}");
+                        b.emit_state();
+                        b.toast(format!("FFmpeg setup failed: {e}"), "error");
+                    }
+                }
+            })
+            .ok();
+    }
+
+    pub fn spawn_restore_session(self: &Arc<Self>) {
+        let b = Arc::clone(self);
+        self.rt.spawn(async move {
+            match b.client.me().await {
+                Ok(user) => {
+                    *b.me.lock() = Some(user.clone());
+                    b.connect_ws();
+                    b.emit_state();
+                    b.send_event("authChanged", json!({ "user": user }));
+                }
+                Err(e) => {
+                    tracing::warn!("Saved session invalid or offline: {e:#}");
+                    if e.to_string().contains("401") {
+                        b.client.set_token(None);
+                        let mut cfg = b.cfg.lock();
+                        cfg.auth_token.clear();
+                        let _ = cfg.save();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn connect_ws(self: &Arc<Self>) {
+        self.disconnect_ws();
+        let Ok((handle, mut rx)) = self.client.connect_ws() else {
+            return;
+        };
+        *self.ws_handle.lock() = Some(handle);
+        let b = Arc::clone(self);
+        self.rt.spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    WsIncoming::VoiceBinary(bytes) => {
+                        b.voice.feed_ws_voice_packet(&bytes);
+                    }
+                    WsIncoming::Connected => {
+                        b.ws_connected.store(true, Ordering::Relaxed);
+                        b.send_event("wsStatus", json!({ "connected": true }));
+                    }
+                    WsIncoming::Disconnected(reason) => {
+                        b.ws_connected.store(false, Ordering::Relaxed);
+                        b.send_event("wsStatus", json!({ "connected": false, "reason": reason }));
+                    }
+                    WsIncoming::Event(ev) => {
+                        b.handle_server_event(ev);
+                    }
+                }
+            }
+            b.ws_connected.store(false, Ordering::Relaxed);
+        });
+    }
+
+    pub fn disconnect_ws(&self) {
+        if let Some(h) = self.ws_handle.lock().take() {
+            h.close();
+        }
+        self.ws_connected.store(false, Ordering::Relaxed);
+    }
+
+    fn handle_server_event(&self, ev: ServerEvent) {
+        match &ev {
+            ServerEvent::Authenticated { .. } => {
+                self.ws_connected.store(true, Ordering::Relaxed);
+            }
+            ServerEvent::VoiceJoined {
+                channel_id,
+                speaker_id,
+                udp_token,
+                udp_voice_port,
+                participants,
+            } => {
+                let squad_id = self.active_voice_squad_id.lock().clone();
+                self.voice_rooms.lock().insert(
+                    channel_id.clone(),
+                    VoiceRoomState {
+                        channel_id: channel_id.clone(),
+                        squad_id,
+                        participants: participants.clone(),
+                    },
+                );
+                if let Some(ws) = self.ws_handle.lock().clone() {
+                    self.voice.join_room(
+                        self.client.base_url(),
+                        *udp_voice_port,
+                        channel_id.clone(),
+                        *speaker_id,
+                        *udp_token,
+                        participants.clone(),
+                        ws,
+                    );
+                }
+                self.send_event("voiceState", self.voice_status_json());
+            }
+            ServerEvent::VoiceStateSnapshot { rooms } => {
+                let mut map = self.voice_rooms.lock();
+                map.clear();
+                for r in rooms {
+                    map.insert(r.channel_id.clone(), r.clone());
+                }
+                drop(map);
+                self.send_event("voiceState", self.voice_status_json());
+            }
+            ServerEvent::VoiceUserJoined {
+                channel_id,
+                participant,
+            } => {
+                {
+                    let mut map = self.voice_rooms.lock();
+                    let entry = map
+                        .entry(channel_id.clone())
+                        .or_insert_with(|| VoiceRoomState {
+                            channel_id: channel_id.clone(),
+                            squad_id: None,
+                            participants: Vec::new(),
+                        });
+                    entry.participants.retain(|p| p.user_id != participant.user_id);
+                    entry.participants.push(participant.clone());
+                }
+                if self.voice.status().channel_id.as_deref() == Some(channel_id.as_str()) {
+                    self.voice.peer_joined(participant.clone());
+                }
+                self.send_event("voiceState", self.voice_status_json());
+            }
+            ServerEvent::VoiceUserLeft {
+                channel_id,
+                user_id,
+                speaker_id,
+            } => {
+                if let Some(room) = self.voice_rooms.lock().get_mut(channel_id) {
+                    room.participants.retain(|p| p.user_id != *user_id);
+                }
+                if self.voice.status().channel_id.as_deref() == Some(channel_id.as_str()) {
+                    self.voice.peer_left(user_id, *speaker_id);
+                }
+                self.send_event("voiceState", self.voice_status_json());
+            }
+            ServerEvent::VoiceUserUpdated {
+                channel_id,
+                participant,
+            } => {
+                if let Some(room) = self.voice_rooms.lock().get_mut(channel_id)
+                    && let Some(p) = room
+                        .participants
+                        .iter_mut()
+                        .find(|p| p.user_id == participant.user_id)
+                {
+                    *p = participant.clone();
+                }
+                if self.voice.status().channel_id.as_deref() == Some(channel_id.as_str()) {
+                    self.voice.peer_updated(participant.clone());
+                }
+                self.send_event("voiceState", self.voice_status_json());
+            }
+            _ => {}
+        }
+
+        if let Ok(mut val) = serde_json::to_value(&ev) {
+            if let Some(clip) = val.get_mut("clip").and_then(|c| c.as_object_mut()) {
+                hydrate_clip_json(&self.client, clip);
+            }
+            if let Some(msg) = val.get_mut("message").and_then(|m| m.as_object_mut()) {
+                if let Some(clip) = msg.get_mut("clip").and_then(|c| c.as_object_mut()) {
+                    hydrate_clip_json(&self.client, clip);
+                }
+                if let Some(att) = msg.get_mut("attachment").and_then(|a| a.as_object_mut())
+                    && let Some(url) = att.get("url").and_then(|u| u.as_str()).map(String::from)
+                {
+                    att.insert(
+                        "url".into(),
+                        Value::String(crate::bridge::abs_authed_url(&self.client, &url)),
+                    );
+                }
+            }
+            self.send_event("wsEvent", val);
+        }
+    }
+
+    pub fn spawn_update_check(self: &Arc<Self>, user_initiated: bool) {
+        let b = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("liteclip-update-check".into())
+            .spawn(move || match updater::check_latest_release() {
+                Ok(Some(info)) => {
+                    *b.update_banner.lock() = Some(UpdateBanner {
+                        version: info.version.clone(),
+                        size: info.size,
+                        installing: false,
+                        progress_text: String::new(),
+                    });
+                    b.emit_state();
+                    if user_initiated {
+                        b.toast(format!("LiteClip v{} is available!", info.version), "info");
+                    }
+                }
+                Ok(None) => {
+                    *b.update_banner.lock() = None;
+                    b.emit_state();
+                    if user_initiated {
+                        b.toast(
+                            format!("You're up to date (LiteClip v{})", updater::APP_VERSION),
+                            "success",
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("Update check skipped: {e}");
+                    if user_initiated {
+                        b.toast(format!("Couldn't check for updates: {e}"), "error");
+                    }
+                }
+            })
+            .ok();
+    }
+
+    pub fn spawn_update_install(self: &Arc<Self>) {
+        {
+            let mut guard = self.update_banner.lock();
+            if let Some(ref mut u) = *guard {
+                if u.installing {
+                    return;
+                }
+                u.installing = true;
+                u.progress_text = "Downloading update…".into();
+            } else {
+                *guard = Some(UpdateBanner {
+                    version: String::new(),
+                    size: 0,
+                    installing: true,
+                    progress_text: "Checking for updates…".into(),
+                });
+            }
+        }
+        self.emit_state();
+        let b = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("liteclip-update-apply".into())
+            .spawn(move || {
+                let b_cb = Arc::clone(&b);
+                let cb = move |msg: &str, frac: f32| {
+                    if let Some(ref mut u) = *b_cb.update_banner.lock() {
+                        u.progress_text = format!("{msg} ({}%)", (frac * 100.0).round() as i32);
+                    }
+                    b_cb.send_progress("update", None, (frac * 100.0) as f64, msg);
+                };
+                match updater::check_and_apply_update(Some(&cb)) {
+                    Ok(updater::UpdateOutcome::Updated { version, exe_path }) => {
+                        b.toast(format!("Updated to v{version} — restarting…"), "success");
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        if let Some(ref p) = *b.proxy.lock() {
+                            let _ = p.send_event(UserEvent::QuitForUpdate(exe_path));
+                        }
+                    }
+                    Ok(updater::UpdateOutcome::UpToDate) => {
+                        *b.update_banner.lock() = None;
+                        b.emit_state();
+                        b.toast("You're already on the latest version", "success");
+                    }
+                    Err(e) => {
+                        if let Some(ref mut u) = *b.update_banner.lock() {
+                            u.installing = false;
+                            u.progress_text.clear();
+                        }
+                        b.emit_state();
+                        b.toast(format!("Update failed: {e}"), "error");
+                    }
+                }
+            })
+            .ok();
+    }
+
+    pub fn trigger_save_hotkey(self: &Arc<Self>, idx: usize) {
+        let cfg = self.cfg.lock().clone();
+        let Some(hk) = cfg.hotkeys.get(idx).cloned() else {
+            return;
+        };
+        let ffmpeg = self.ffmpeg_exe.lock().clone();
+        let lib = Arc::clone(&self.library);
+        let b = Arc::clone(self);
+        self.recorder.lock().save_clip(
+            cfg,
+            ffmpeg,
+            lib,
+            hk.full,
+            hk.seconds,
+            move |res| match res {
+                Ok((_, label)) => {
+                    b.send_event("clipsChanged", json!({}));
+                    b.emit_state();
+                    b.toast(format!("Clip saved ({label})"), "success");
+                }
+                Err(e) => {
+                    b.toast(e, "error");
+                }
+            },
+        );
+    }
+
+    pub fn start_medal_import(
+        self: &Arc<Self>,
+        move_files: bool,
+        compress: bool,
+    ) -> anyhow::Result<()> {
+        if self.medal_job.lock().is_some() {
+            anyhow::bail!("A Medal import is already running");
+        }
+        let Some(exe) = self.ffmpeg_exe.lock().clone() else {
+            anyhow::bail!("FFmpeg is not ready yet");
+        };
+        let cfg = self.cfg.lock().clone();
+        let clips = match self.medal_scan_cache.lock().take() {
+            Some(c) => c,
+            None => medal::scan(&cfg, &self.library).0,
+        };
+        let enc = self.recorder.lock().encoder(&cfg, Some(&exe));
+        self.medal_cancel.store(false, Ordering::Relaxed);
+        *self.medal_job.lock() = Some(MedalJobStatus {
+            percent: -1,
+            text: "Starting…".into(),
+        });
+        self.emit_state();
+
+        let b = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("liteclip-medal".into())
+            .spawn(move || {
+                let b_p = Arc::clone(&b);
+                let res = medal::import_clips(
+                    &cfg,
+                    &exe,
+                    enc.as_ref(),
+                    &b.library,
+                    &clips,
+                    move_files,
+                    compress,
+                    &b.medal_cancel,
+                    &move |pct, text| {
+                        *b_p.medal_job.lock() = Some(MedalJobStatus {
+                            percent: pct,
+                            text: text.to_string(),
+                        });
+                        b_p.send_progress("medal", None, pct as f64, text);
+                    },
+                );
+                *b.medal_job.lock() = None;
+                b.send_event(
+                    "medalDone",
+                    json!({
+                        "imported": res.imported,
+                        "compressed": res.compressed,
+                        "skipped": res.skipped,
+                        "savedBytes": res.saved_bytes,
+                        "cancelled": res.cancelled,
+                        "error": res.error,
+                    }),
+                );
+                b.send_event("clipsChanged", json!({}));
+                b.emit_state();
+            })
+            .ok();
+        Ok(())
+    }
+}
+
+pub fn apply_voice_config(voice: &VoiceEngine, cfg: &Config) {
+    voice.set_noise_suppression(cfg.voice_noise_suppression);
+    voice.set_vad_threshold(cfg.voice_vad_threshold_db);
+    voice.set_push_to_talk(cfg.voice_push_to_talk);
+    voice.set_master_volume(cfg.voice_output_volume);
+    voice.set_input_device(
+        (!cfg.voice_input_device.trim().is_empty()).then(|| cfg.voice_input_device.clone()),
+    );
+    voice.set_output_device(
+        (!cfg.voice_output_device.trim().is_empty()).then(|| cfg.voice_output_device.clone()),
+    );
+}
+
+/// Percent-encodes a single URL path segment (RFC 3986 unreserved characters kept literal).
+pub fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn clip_to_json(c: &ClipEntry) -> Value {
+    let thumb = c
+        .thumb_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| format!("https://thumbs.liteclip/{}", encode_path_segment(&n.to_string_lossy())));
+    let link = c.link_url.as_ref().map(|url| {
+        json!({
+            "url": url,
+            "expires": if c.link_expires > 0 { Some(c.link_expires) } else { None },
+        })
+    });
+    let mix = c.mix.as_ref().map(|list| {
+        list.iter()
+            .map(|m| {
+                json!({
+                    "track": m.track,
+                    "muted": m.muted,
+                    "volume": m.volume,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    json!({
+        "id": c.id,
+        "title": c.title,
+        "url": format!("https://clips.liteclip/{}", encode_path_segment(&c.id)),
+        "thumb": thumb,
+        "created": c.created,
+        "size": c.size,
+        "duration": c.duration,
+        "width": c.width,
+        "height": c.height,
+        "favorite": c.favorite,
+        "source": c.source,
+        "game": c.game,
+        "link": link,
+        "audio": c.audio,
+        "mix": mix,
+    })
+}
+
+pub fn timeline_to_json(tl: &TimelineData) -> Value {
+    let strip = tl
+        .strip_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| format!("https://thumbs.liteclip/{}", encode_path_segment(&n.to_string_lossy())));
+    let tracks: Vec<Value> = tl
+        .tracks
+        .iter()
+        .map(|t| {
+            let url = t
+                .stem_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| {
+                    format!(
+                        "https://preview.liteclip/{}",
+                        encode_path_segment(&n.to_string_lossy())
+                    )
+                });
+            json!({
+                "index": t.index,
+                "name": t.name,
+                "kind": t.kind,
+                "user": t.user,
+                "wave": t.wave,
+                "url": url,
+            })
+        })
+        .collect();
+    json!({
+        "strip": strip,
+        "frames": tl.frames,
+        "tracks": tracks,
+    })
+}
+
+pub fn settings_to_json(cfg: &Config) -> Value {
+    let hotkeys: Vec<Value> = cfg
+        .hotkeys
+        .iter()
+        .map(|k| {
+            json!({
+                "key": k.key,
+                "seconds": k.seconds,
+                "quality": if k.full { "full" } else { "720p" },
+            })
+        })
+        .collect();
+    json!({
+        "hotkeys": hotkeys,
+        "fps": cfg.fps,
+        "mic": cfg.mic,
+        "discord": cfg.discord,
+        "squadSync": cfg.squad_sync,
+        "squadCode": cfg.squad_code,
+        "squadName": cfg.squad_name,
+        "maxStorageGB": cfg.max_storage_gb,
+        "quality": cfg.quality_preset(),
+        "startWithWindows": cfg.start_with_windows,
+        "clipsFolder": cfg.clips_folder.to_string_lossy(),
+        "linkExpiry": cfg.link_expiry,
+        "accent": cfg.accent,
+        // Extended Squads & Voice settings
+        "serverUrl": cfg.server_url,
+        "voiceNoiseSuppression": cfg.voice_noise_suppression,
+        "voiceVadThresholdDb": cfg.voice_vad_threshold_db,
+        "voicePushToTalk": cfg.voice_push_to_talk,
+        "voicePttKey": cfg.voice_ptt_key,
+        "voiceInputDevice": cfg.voice_input_device,
+        "voiceOutputDevice": cfg.voice_output_device,
+        "voiceOutputVolume": cfg.voice_output_volume,
+    })
+}
+
+fn hydrate_clip_json(client: &SquadClient, clip: &mut serde_json::Map<String, Value>) {
+    if let Some(url) = clip
+        .get("stream_url")
+        .and_then(|u| u.as_str())
+        .map(String::from)
+    {
+        clip.insert(
+            "stream_url".into(),
+            Value::String(crate::bridge::abs_authed_url(client, &url)),
+        );
+    }
+    if let Some(url) = clip
+        .get("thumb_url")
+        .and_then(|u| u.as_str())
+        .map(String::from)
+    {
+        clip.insert(
+            "thumb_url".into(),
+            Value::String(crate::bridge::abs_authed_url(client, &url)),
+        );
+    }
+}

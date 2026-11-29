@@ -11,14 +11,12 @@ path = "src/main.rs"
 liteclip-protocol = { path = "../liteclip-protocol" }
 liteclip-core = { path = "../liteclip-core" }
 liteclip-net = { path = "../liteclip-net" }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
-egui = "0.31"
-egui_extras = { version = "0.31", features = ["image"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "ico"] }
-tray-icon = "0.20"
-global-hotkey = "0.7"
+tao = "0.38"
+wry = "0.58"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+tray-icon = "0.27"
+global-hotkey = "0.10"
 rfd = "0.15"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,7 +26,11 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 parking_lot = "0.12"
 open = "5"
-raw-window-handle = "0.6"
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

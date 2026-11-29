@@ -8,7 +8,15 @@ use liteclip_core::{
     VoiceTrackRecorder, clock, encoders, win32,
 };
 
-use crate::theme::format_length_short;
+pub fn format_length_short(seconds: i32) -> String {
+    if seconds >= 60 && seconds % 60 == 0 {
+        format!("{} min", seconds / 60)
+    } else if seconds >= 60 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds} s")
+    }
+}
 
 pub struct RecorderController {
     video: Option<Arc<VideoCapture>>,
@@ -171,9 +179,9 @@ impl RecorderController {
             return "Saving clip...".into();
         }
         match v.state().as_str() {
-            "recording" => format!("Recording · {}", format_length_short(cfg.buffer_seconds())),
+            "recording" => format!("Recording – last {}", format_length_short(cfg.buffer_seconds())),
             "no encoder" => "No GPU encoder".into(),
-            _ => "Starting...".into(),
+            _ => "Starting…".into(),
         }
     }
 

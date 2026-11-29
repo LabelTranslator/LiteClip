@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiteClip</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13.5"/><circle cx="16" cy="16" r="7"/></svg>
+      LiteClip
+    </div>
+    <nav class="nav">
+      <button class="nav-item active" data-nav="library"><svg data-i="grid"></svg>Clips<span class="count" id="countAll"></span></button>
+      <button class="nav-item" data-nav="favorites"><svg data-i="star"></svg>Favorites<span class="count" id="countFav"></span></button>
+      <button class="nav-item" data-nav="squads"><svg data-i="users"></svg>Squads<span class="count" id="countSquads"></span></button>
+      <button class="nav-item" data-nav="friends"><svg data-i="userPlus"></svg>Friends<span class="count" id="countFriends"></span></button>
+      <button class="nav-item" data-nav="settings"><svg data-i="sliders"></svg>Settings</button>
+    </nav>
+    <div class="side-foot">
+      <div class="voice-dock" id="voiceDock" hidden>
+        <div class="voice-dock-top">
+          <span class="voice-dock-dot"></span>
+          <div class="voice-dock-info">
+            <b id="voiceDockName">Voice</b>
+            <span id="voiceDockMeta">Connected</span>
+          </div>
+        </div>
+        <div class="voice-dock-btns">
+          <button class="icon-btn sm" id="vdMute" title="Mute microphone" aria-label="Mute microphone"><svg data-i="mic"></svg></button>
+          <button class="icon-btn sm" id="vdDeafen" title="Deafen audio" aria-label="Deafen audio"><svg data-i="headphones"></svg></button>
+          <button class="icon-btn sm danger" id="vdLeave" title="Disconnect voice" aria-label="Disconnect voice"><svg data-i="phoneOff"></svg></button>
+        </div>
+      </div>
+      <button class="update-pill" id="updatePill" hidden><svg data-i="download"></svg><span id="updatePillText">Update available</span></button>
+      <button class="acct-chip" id="accountChip" title="LiteClip Account">
+        <span class="acct-av" id="acctAv">?</span>
+        <span class="acct-meta"><b id="acctName">Sign in</b><span id="acctSub">Squads, chat &amp; voice</span></span>
+        <span class="acct-dot" id="acctDot" hidden></span>
+      </button>
+      <button class="rec" id="recPill" data-state="starting"><span class="rec-dot"></span><span class="rec-text" id="recText">Starting…</span></button>
+      <div>
+        <div class="storage-row"><span>Storage</span><span id="storageText"></span></div>
+        <div class="meter" id="storageMeter"><i></i></div>
+      </div>
+      <div class="hint" id="hotkeyHint"></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- Library / Favorites -->
+    <section class="view" id="viewLibrary">
+      <header class="topbar">
+        <h1 class="page-title"><span id="libTitle">Clips</span><span class="page-count" id="libCount"></span></h1>
+        <label class="search">
+          <svg data-i="search"></svg>
+          <input id="search" type="search" placeholder="Search clips or games" spellcheck="false" autocomplete="off">
+          <kbd>/</kbd>
+          <button class="icon-btn sm search-clear" id="searchClear" aria-label="Clear search"><svg data-i="x"></svg></button>
+        </label>
+        <button class="btn btn-ghost" id="sortBtn" aria-haspopup="menu"><svg data-i="sort"></svg><span></span><svg data-i="chevron" class="chev"></svg></button>
+        <button class="btn btn-primary" id="importBtn" aria-haspopup="menu"><svg data-i="plus"></svg>Import<svg data-i="chevron" class="chev"></svg></button>
+      </header>
+      <div class="scroller" id="libScroller">
+        <div class="grid" id="grid"></div>
+        <div class="empty" id="empty" hidden></div>
+      </div>
+    </section>
+
+    <!-- Clip -->
+    <section class="view" id="viewClip" hidden>
+      <header class="clip-head">
+        <button class="icon-btn" id="backBtn" aria-label="Back to library" title="Back (Esc)"><svg data-i="back"></svg></button>
+        <div class="title-edit">
+          <h1 class="clip-title" id="clipTitle" title="Click to rename"></h1>
+          <input class="clip-title-input" id="clipTitleInput" spellcheck="false" autocomplete="off" hidden>
+          <button class="icon-btn sm" id="renameBtn" aria-label="Rename" title="Rename"><svg data-i="pencil"></svg></button>
+          <div class="title-error" id="titleError" hidden></div>
+        </div>
+      </header>
+      <div class="clip-scroll" id="clipScroll">
+        <div class="clip-layout">
+          <div class="clip-main">
+            <div class="player" id="player" tabindex="-1">
+              <video id="video" preload="metadata" playsinline crossorigin="anonymous"></video>
+              <div class="player-msg"><svg data-i="film"></svg><b id="playerMsgTitle"></b><span id="playerMsgText"></span></div>
+              <button class="big-play" id="bigPlay" aria-label="Play"><svg data-i="play"></svg></button>
+              <div class="controls">
+                <div class="scrub" id="scrub">
+                  <div class="scrub-track"><i class="buf" id="scrubBuf"></i><i class="fill" id="scrubFill"></i><i class="knob" id="scrubKnob"></i></div>
+                  <div class="scrub-tip" id="scrubTip">0:00</div>
+                </div>
+                <div class="ctrl-row">
+                  <button class="ctl" id="playBtn" aria-label="Play (Space)"></button>
+                  <div class="vol">
+                    <button class="ctl" id="muteBtn" aria-label="Mute (M)"></button>
+                    <input type="range" id="volume" min="0" max="1" step="0.01" aria-label="Volume">
+                  </div>
+                  <span class="time" id="time">0:00 / 0:00</span>
+                  <span class="grow"></span>
+                  <button class="ctl" id="fsBtn" aria-label="Fullscreen (F)"></button>
+                </div>
+              </div>
+            </div>
+
+            <div class="editor" id="editor">
+              <div class="tl" id="tl">
+                <div class="tl-rail" id="tlRail">
+                  <div class="tl-rail-ruler"></div>
+                  <div class="tl-rail-video"><svg data-i="film"></svg><span>Video</span></div>
+                  <div class="tl-rail-audio" id="tlAudioHeads"></div>
+                </div>
+                <div class="tl-in" id="tlIn">
+                  <div class="tl-ruler" id="tlRuler"></div>
+                  <div class="tl-lanes" id="tlLanes">
+                    <div class="tl-track">
+                      <div class="tl-strip" id="tlStrip"></div>
+                      <div class="tl-sel" id="tlSel">
+                        <span class="tl-h s" data-h="start" tabindex="0" role="slider" aria-label="Trim start" title="Drag to trim the start"></span>
+                        <span class="tl-h e" data-h="end" tabindex="0" role="slider" aria-label="Trim end" title="Drag to trim the end"></span>
+                      </div>
+                    </div>
+                    <div class="tl-audio-waves" id="tlAudioWaves"></div>
+                    <i class="tl-dim l" id="tlDimL"></i>
+                    <i class="tl-dim r" id="tlDimR"></i>
+                  </div>
+                  <div class="tl-head" id="tlHead"></div>
+                </div>
+              </div>
+              <div class="ed-bar">
+                <div class="trim-readout" id="trimReadout"></div>
+                <span class="trim-hint" id="trimHint" hidden>Saves automatically on exit</span>
+                <div class="trim-actions">
+                  <button class="btn btn-ghost" id="audioReset" hidden>Reset audio</button>
+                  <button class="btn btn-ghost" id="trimReset" hidden>Reset trim</button>
+                </div>
+                <div class="trim-status job" id="trimStatus" hidden><span class="job-text"></span><div class="progress"><i></i></div></div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="clip-side">
+            <div class="panel">
+              <button class="action" id="actFav"><svg data-i="star"></svg><span id="actFavText">Favorite</span></button>
+              <button class="action" id="actPostSquad"><svg data-i="users"></svg>Post to Squad</button>
+              <div class="job" id="squadUploadJob" hidden><span class="job-text"></span><div class="progress"><i></i></div></div>
+              <button class="action" id="actDiscord"><svg data-i="chat"></svg>Copy for Discord</button>
+              <div class="job" id="discordJob" hidden><span class="job-text"></span><div class="progress"><i></i></div></div>
+              <p class="note" id="discordNote" hidden></p>
+              <button class="action" id="actFolder"><svg data-i="folder"></svg>Show in folder</button>
+              <button class="action" id="actSaveCopy"><svg data-i="scissors"></svg>Save as new clip</button>
+              <div class="job" id="saveCopyJob" hidden><span class="job-text"></span><div class="progress"><i></i></div></div>
+              <div class="action-sep"></div>
+              <button class="action danger" id="actDelete"><svg data-i="trash"></svg>Delete clip</button>
+            </div>
+
+            <div class="panel pad">
+              <h2 class="panel-title">Share link</h2>
+              <div id="linkBox" hidden>
+                <div class="link-field">
+                  <input class="field" id="linkInput" readonly aria-label="Link">
+                  <button class="icon-btn" id="copyLink" aria-label="Copy link" title="Copy"><svg data-i="copy"></svg></button>
+                  <button class="icon-btn" id="openLink" aria-label="Open link in browser" title="Open in browser"><svg data-i="external"></svg></button>
+                </div>
+                <p class="link-exp" id="linkExp"></p>
+              </div>
+              <div class="link-make">
+                <button class="btn select" id="expiryBtn" aria-haspopup="menu"><span></span><svg data-i="chevron" class="chev"></svg></button>
+                <button class="btn btn-primary" id="getLinkBtn"><svg data-i="link"></svg><span id="getLinkText">Get link</span></button>
+              </div>
+              <div class="job" id="linkJob" hidden><span class="job-text"></span><div class="progress"><i></i></div></div>
+              <p class="fine">Uploaded to a free public file host – anyone with the link can watch.</p>
+            </div>
+          </aside>
+
+          <dl class="panel pad details" id="details"></dl>
+        </div>
+      </div>
+    </section>
+
+    <!-- Unified Squads (Clips, Albums, Text Channels, Voice Channels & DMs) -->
+    <section class="view" id="viewSquads" hidden>
+      <div class="auth-wrap" id="squadsAuth" hidden></div>
+      <div class="sq-layout" id="squadsWorkspace" hidden>
+        <aside class="sq-rail">
+          <div class="sq-rail-top">
+            <button class="btn select sq-switcher" id="sqSwitchBtn" aria-haspopup="menu">
+              <span class="sq-switch-inner" id="sqSwitchLabel">Select a Squad</span>
+              <svg data-i="chevron" class="chev"></svg>
+            </button>
+            <button class="icon-btn sm" id="sqMoreBtn" title="Squad actions" aria-label="Squad actions" aria-haspopup="menu"><svg data-i="plus"></svg></button>
+          </div>
+          <div class="sq-rail-scroll" id="sqRailScroll"></div>
+        </aside>
+        <div class="sq-stage" id="sqStage"></div>
+      </div>
+    </section>
+
+    <!-- Friends -->
+    <section class="view" id="viewFriends" hidden>
+      <header class="topbar">
+        <h1 class="page-title"><span>Friends</span><span class="page-count" id="friendsCount"></span></h1>
+        <label class="search" id="friendSearchWrap">
+          <svg data-i="search"></svg>
+          <input id="friendSearch" type="search" placeholder="Add friend by @username" spellcheck="false" autocomplete="off">
+          <button class="icon-btn sm search-clear" id="friendSearchClear" aria-label="Clear search"><svg data-i="x"></svg></button>
+        </label>
+        <button class="btn btn-primary" id="friendAddQuickBtn"><svg data-i="userPlus"></svg>Add friend</button>
+        <button class="icon-btn" id="friendsRefreshBtn" title="Refresh friends" aria-label="Refresh friends"><svg data-i="refresh"></svg></button>
+      </header>
+      <div class="scroller" id="friendsScroller">
+        <div class="auth-wrap" id="friendsAuth" hidden></div>
+        <div class="friends-body" id="friendsBody" hidden></div>
+      </div>
+    </section>
+
+    <!-- Settings -->
+    <section class="view" id="viewSettings" hidden>
+      <header class="topbar"><h1 class="page-title">Settings</h1></header>
+      <div class="scroller" id="setScroller">
+        <div class="settings">
+          <div class="callout error" id="setErrors" hidden></div>
+
+          <section class="set-group">
+            <h2>Recording</h2>
+            <div class="set-card">
+              <div class="set-row">
+                <span class="set-label"><b>Frame rate</b><span id="fpsNote"></span></span>
+                <button class="btn select" id="fpsBtn" aria-haspopup="menu"><span></span><svg data-i="chevron" class="chev"></svg></button>
+              </div>
+              <div class="set-row">
+                <span class="set-label"><b>Quality</b><span>Higher quality looks sharper but makes bigger files.</span></span>
+                <button class="btn select" data-select="quality" aria-haspopup="menu"><span></span><svg data-i="chevron" class="chev"></svg></button>
+              </div>
+              <label class="set-row">
+                <span class="set-label"><b>Microphone</b><span>Include your voice in clips.</span></span>
+                <input type="checkbox" class="toggle" data-setting="mic">
+              </label>
+              <label class="set-row">
+                <span class="set-label"><b>Separate Discord audio</b><span>Record Discord on its own track so you can mute or adjust it separately.</span></span>
+                <input type="checkbox" class="toggle" data-setting="discord">
+              </label>
+              <div class="set-sub-group" id="squadBox">
+                <label class="set-row">
+                  <span class="set-label"><b>Sync squad voices in Discord calls</b><span>Gets real, unmixed audio from each friend running LiteClip in your Discord Group Chats, DMs, and servers — zero bots or servers.</span></span>
+                  <input type="checkbox" class="toggle" data-setting="squadSync">
+                </label>
+                <div class="set-row squad-body" id="squadFields">
+                  <div class="squad-grid">
+                    <label class="squad-field">
+                      <span>Your name</span>
+                      <input class="field" id="squadName" type="text" maxlength="32" placeholder="Shown on your track" spellcheck="false" autocomplete="off">
+                    </label>
+                    <label class="squad-field">
+                      <span>Squad code</span>
+                      <div class="squad-code-wrap">
+                        <input class="field" id="squadCode" type="text" maxlength="48" placeholder="Paste or generate a code" spellcheck="false" autocomplete="off">
+                        <button class="btn" id="squadGenBtn" type="button" title="Generate a private squad code">New</button>
+                        <button class="icon-btn" id="squadCopyBtn" type="button" title="Copy squad code" aria-label="Copy squad code"><svg data-i="copy"></svg></button>
+                      </div>
+                    </label>
+                  </div>
+                  <div class="squad-foot">
+                    <div class="bot-status" id="squadStatus" data-state="needs_code"><span class="bot-dot"></span><span id="squadStatusText"></span></div>
+                    <button class="icon-btn sm" id="squadRefreshBtn" type="button" title="Check who is online" aria-label="Refresh online friends" hidden><svg data-i="refresh"></svg></button>
+                  </div>
+                  <p class="squad-guide">Share one Squad code in your Discord group chat and save — everyone running LiteClip with the same code syncs automatically on every clip (end-to-end encrypted).</p>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="set-group">
+            <h2>Hotkeys</h2>
+            <div class="set-card" id="hotkeyCard">
+              <div class="hk-head"><span>Hotkey</span><span>Clip length</span><span>Resolution</span></div>
+              <!-- one .hk-row per hotkey, built by app.js -->
+              <div class="set-row hk-add" id="hotkeyAddRow"><button class="btn btn-ghost" id="addHotkey"><svg data-i="plus"></svg>Add hotkey</button></div>
+            </div>
+            <p class="set-note warn" id="hotkeyWarn" hidden>Two hotkeys use the same keys – change one of them to save.</p>
+            <p class="set-note">Click a hotkey, then press the new key combination. Esc cancels.</p>
+          </section>
+
+          <section class="set-group">
+            <h2>Storage</h2>
+            <div class="set-card">
+              <div class="set-row">
+                <span class="set-label"><b>Clips folder</b><span class="path" id="folderPath"></span></span>
+                <button class="btn" id="pickFolder"><svg data-i="folder"></svg>Change…</button>
+              </div>
+              <div class="set-row">
+                <span class="set-label"><b>Storage limit</b><span>Oldest recorded clips are removed past this limit. Favorites and imports are always kept.</span></span>
+                <span class="num"><input class="field" type="number" id="maxGB" min="1" max="10000" step="1" aria-label="Storage limit in GB">GB</span>
+                <div class="set-meter"><div class="meter" id="setMeter"><i></i></div><span id="setMeterText"></span></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="set-group">
+            <h2>Sharing</h2>
+            <div class="set-card">
+              <div class="set-row">
+                <span class="set-label"><b>Default link length</b><span>How long new links keep working.</span></span>
+                <button class="btn select" data-select="linkExpiry" aria-haspopup="menu"><span></span><svg data-i="chevron" class="chev"></svg></button>
+              </div>
+            </div>
+          </section>
+
+          <section class="set-group">
+            <h2>Appearance</h2>
+            <div class="set-card">
+              <div class="set-row">
+                <span class="set-label"><b>Accent color</b><span>Buttons, highlights and the tray icon.</span></span>
+                <div class="swatches" id="swatches" role="radiogroup" aria-label="Accent color">
+                  <label class="swatch custom" id="accentCustom" title="Custom color"><svg data-i="check"></svg><input type="color" id="accentPick" aria-label="Custom accent color"></label>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="set-group">
+            <h2>Voice &amp; Audio</h2>
+            <div class="set-card">
+              <div class="set-row">
+                <span class="set-label"><b>Input microphone</b><span>Device used in Squad voice channels and DM calls.</span></span>
+                <button class="btn select" id="voiceInputBtn" aria-haspopup="menu"><span>Default</span><svg data-i="chevron" class="chev"></svg></button>
+              </div>
+              <div class="set-row">
+                <span class="set-label"><b>Output device</b><span>Headphones or speakers for Squad voice chat.</span></span>
+                <button class="btn select" id="voiceOutputBtn" aria-haspopup="menu"><span>Default</span><svg data-i="chevron" class="chev"></svg></button>
+              </div>
+              <label class="set-row">
+                <span class="set-label"><b>AI noise suppression</b><span>Filter keyboard clicks and fan noise with RNNoise.</span></span>
+                <input type="checkbox" class="toggle" data-setting="voiceNoiseSuppression">
+              </label>
+              <label class="set-row">
+                <span class="set-label"><b>Push-to-talk</b><span>Only transmit voice while holding your PTT key.</span></span>
+                <input type="checkbox" class="toggle" data-setting="voicePushToTalk">
+              </label>
+              <div class="set-row" id="pttKeyRow">
+                <span class="set-label"><b>Push-to-talk key</b><span>Key held while speaking (e.g. V, CapsLock, Alt).</span></span>
+                <input class="field" id="voicePttKey" type="text" maxlength="24" style="width:130px;text-align:center" spellcheck="false" autocomplete="off">
+              </div>
+              <div class="set-row">
+                <span class="set-label"><b>Voice output volume</b><span>Master loudness of friends in voice calls.</span></span>
+                <div class="set-vol">
+                  <input type="range" id="voiceOutVol" min="0" max="2" step="0.05" value="1" aria-label="Voice output volume">
+                  <span id="voiceOutVolText">100%</span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="set-group">
+            <h2>Account &amp; Server</h2>
+            <div class="set-card">
+              <div class="set-row" id="setAccountRow">
+                <span class="set-label"><b id="setAccountTitle">Not signed in</b><span id="setAccountSub">Sign in to share clips to Squads, chat, and talk in voice.</span></span>
+                <button class="btn" id="setAccountBtn">Sign in</button>
+              </div>
+              <div class="set-row">
+                <span class="set-label"><b>Server address</b><span>LiteClip Squad &amp; Voice server URL.</span></span>
+                <input class="field" id="setServerUrl" type="url" style="width:280px" spellcheck="false" autocomplete="off" placeholder="https://liteclip.labeltranslator.com">
+              </div>
+            </div>
+          </section>
+
+          <section class="set-group">
+            <h2>General</h2>
+            <div class="set-card">
+              <label class="set-row">
+                <span class="set-label"><b>Start with Windows</b><span>Open LiteClip in the tray when you sign in.</span></span>
+                <input type="checkbox" class="toggle" data-setting="startWithWindows">
+              </label>
+            </div>
+          </section>
+
+          <section class="set-group">
+            <h2>About</h2>
+            <div class="set-card about">
+              <div class="set-row">
+                <span class="about-mark"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13.5"/><circle cx="16" cy="16" r="7"/></svg></span>
+                <span class="set-label"><b id="aboutVersion">LiteClip</b><span id="aboutEncoder"></span></span>
+              </div>
+              <div class="set-row">
+                <svg data-i="refresh"></svg>
+                <span class="grow" id="aboutUpdateText">Updates install automatically from GitHub Releases.</span>
+                <button class="btn" id="checkUpdateBtn" type="button">Check for updates</button>
+              </div>
+              <div class="set-row"><svg data-i="link"></svg>Links are uploaded to a free public file host – anyone with the link can watch.</div>
+            </div>
+          </section>
+        </div>
+        <div class="savebar" id="saveBar" hidden>
+          <span id="saveText">You have unsaved changes</span>
+          <button class="btn btn-ghost" id="discardBtn">Discard</button>
+          <button class="btn btn-primary" id="saveBtn">Save changes</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="drop" id="drop" hidden>
+  <div class="drop-box">
+    <div class="drop-icon"><svg data-i="upload"></svg></div>
+    <h2>Drop videos to add them to LiteClip</h2>
+    <p>MP4, MKV, MOV, WEBM and other video files</p>
+  </div>
+</div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script src="app.js"></script>
+<script src="social.js"></script>
+</body>
+</html>

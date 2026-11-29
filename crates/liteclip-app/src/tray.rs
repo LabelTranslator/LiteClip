@@ -6,7 +6,21 @@ use liteclip_core::{ClipKey, Config};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::theme::{format_length_short, parse_hex_color};
+use crate::recorder::format_length_short;
+
+fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[0..2], 16),
+            u8::from_str_radix(&s[2..4], 16),
+            u8::from_str_radix(&s[4..6], 16),
+        )
+    {
+        return (r, g, b);
+    }
+    (229, 72, 77)
+}
 
 #[derive(Debug, Clone)]
 pub enum TrayAction {
@@ -160,7 +174,7 @@ impl TrayController {
 
 /// Renders the signature LiteClip ring-and-dot 32x32 RGBA icon dynamically tinted to `accent_hex`.
 pub fn make_tray_icon(accent_hex: &str) -> Option<Icon> {
-    let c = parse_hex_color(accent_hex);
+    let (cr, cg, cb) = parse_hex_rgb(accent_hex);
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
     let cx = 15.5f32;
@@ -178,9 +192,9 @@ pub fn make_tray_icon(accent_hex: &str) -> Option<Icon> {
             let alpha = ring.max(dot);
             if alpha > 0.01 {
                 let idx = (y * size + x) * 4;
-                rgba[idx] = c.r();
-                rgba[idx + 1] = c.g();
-                rgba[idx + 2] = c.b();
+                rgba[idx] = cr;
+                rgba[idx + 1] = cg;
+                rgba[idx + 2] = cb;
                 rgba[idx + 3] = (alpha * 255.0).round() as u8;
             }
         }
@@ -272,7 +286,7 @@ pub fn parse_global_hotkey(s: &str) -> Option<HotKey> {
             "ctrl" | "control" => mods |= Modifiers::CONTROL,
             "alt" => mods |= Modifiers::ALT,
             "shift" => mods |= Modifiers::SHIFT,
-            "win" | "super" | "meta" => mods |= Modifiers::SUPER,
+            "win" | "super" | "meta" => mods |= Modifiers::META,
             other => {
                 if code.is_some() {
                     return None;
