@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use liteclip_core::{
     ClipEntry, ClipPlayer, Config, Ffmpeg, Library, MedalClip, MedalImportResult, PlayerSource,
-    ShareLink, TimelineData, TrackMix, TrackMixState, VideoFrame, clock, medal, share, win32,
+    ShareLink, TimelineData, TrackMix, TrackMixState, VideoFrame, clock, medal, share, updater,
+    win32,
 };
 use liteclip_net::{
     SquadClient, UploadClipParams, VoiceEngine, VoiceSettings, WsHandle, WsIncoming,
@@ -76,6 +77,8 @@ pub enum AppEvent {
     TimelineReady(String, Result<TimelineData, String>),
     BusyProgress(String, f32),
     BusyDone,
+    FfmpegReady(Result<PathBuf, String>),
+    UpdateChecked(Result<updater::UpdateOutcome, String>, bool),
     DiscordCopyReady(Result<PathBuf, String>),
     ShareLinkReady(String, Result<ShareLink, String>),
     TrimDone(Result<String, String>),
@@ -391,12 +394,15 @@ pub struct LiteClipApp {
     pub hidden_to_tray: bool,
     pub should_exit: bool,
     pub last_tick_1s: Instant,
+    pub last_update_check: Instant,
+    pub update_checking: bool,
     pub ram_mb: f64,
     pub ptt_vk: u32,
 }
 
 impl LiteClipApp {
-    pub fn new(start_minimized: bool) -> Self {
+    pub fn new(start_minimized: bool, just_updated: bool) -> Self {
+        updater::cleanup_old_binaries();
         let cfg = Config::load();
         let theme = Theme::from_accent(&cfg.accent);
         let ffmpeg_exe = Ffmpeg::find(&cfg);
@@ -561,6 +567,8 @@ impl LiteClipApp {
             hidden_to_tray: start_minimized,
             should_exit: false,
             last_tick_1s: Instant::now(),
+            last_update_check: Instant::now(),
+            update_checking: false,
             ram_mb: win32::process_memory_mb(),
             ptt_vk,
         };
@@ -568,11 +576,17 @@ impl LiteClipApp {
         for err in hk_errs {
             app.push_toast(err, ToastKind::Error);
         }
-        if app.ffmpeg_exe.is_none() {
+        if just_updated {
             app.push_toast(
-                "FFmpeg not found. Put ffmpeg.exe in %LOCALAPPDATA%\\LiteClip\\ffmpeg\\ or set path in Settings.",
-                ToastKind::Error,
+                format!("Updated to LiteClip v{}!", updater::APP_VERSION),
+                ToastKind::Success,
             );
+        }
+        if app.ffmpeg_exe.is_none() {
+            app.start_auto_ffmpeg_download();
+        }
+        if updater::is_installed_copy() {
+            app.spawn_update_check(false, Duration::from_secs(4));
         }
 
         // Probe server health & auto-authenticate if token is saved.
@@ -586,6 +600,57 @@ impl LiteClipApp {
         }
 
         app
+    }
+
+    pub fn start_auto_ffmpeg_download(&mut self) {
+        self.busy_label = Some("Downloading video engine (first launch only)...".into());
+        self.busy_progress = 0.01;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let tx_p = tx.clone();
+            let res = Ffmpeg::download_bundled(&move |label, frac| {
+                let _ = tx_p.send(AppEvent::BusyProgress(label.to_string(), frac));
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::FfmpegReady(res));
+        });
+    }
+
+    pub fn spawn_update_check(&mut self, manual: bool, delay: Duration) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.last_update_check = Instant::now();
+        let tx = self.tx.clone();
+        let can_apply = updater::is_installed_copy();
+        std::thread::spawn(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let res = if can_apply {
+                let tx_p = tx.clone();
+                updater::check_and_apply_update(Some(&move |label, frac| {
+                    let _ = tx_p.send(AppEvent::BusyProgress(label.to_string(), frac));
+                }))
+                .map_err(|e| e.to_string())
+            } else {
+                match updater::check_latest_release() {
+                    Ok(Some(info)) => Err(format!(
+                        "LiteClip v{} is available (running dev copy; install LiteClip.exe to auto-update)",
+                        info.version
+                    )),
+                    Ok(None) => Ok(updater::UpdateOutcome::UpToDate),
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            let _ = tx.send(AppEvent::UpdateChecked(res, manual));
+        });
+    }
+
+    pub fn check_for_updates_now(&mut self) {
+        self.push_toast("Checking GitHub for updates...", ToastKind::Info);
+        self.spawn_update_check(true, Duration::ZERO);
     }
 
     pub fn push_toast(&mut self, msg: impl Into<String>, kind: ToastKind) {
@@ -1415,6 +1480,13 @@ impl LiteClipApp {
             }
         }
 
+        // 1b. Unhide & focus if a second LiteClip launch asked us to show the window
+        if win32::poll_show_window_event() {
+            self.hidden_to_tray = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
         // 2. Poll Push-to-Talk key globally if enabled
         if self.cfg.voice_push_to_talk && self.ptt_vk != 0 {
             let down = win32::is_vk_down(self.ptt_vk);
@@ -1435,6 +1507,14 @@ impl LiteClipApp {
             self.toasts.retain(|t| t.expires_at > now);
             for list in self.typing_users.values_mut() {
                 list.retain(|(_, exp)| *exp > now);
+            }
+            // Background auto-update check every 4 hours when installed (never interrupts an active voice call)
+            if updater::is_installed_copy()
+                && !self.update_checking
+                && !self.voice.status().connected
+                && self.last_update_check.elapsed() >= Duration::from_secs(4 * 3600)
+            {
+                self.spawn_update_check(false, Duration::ZERO);
             }
         }
 
@@ -1529,6 +1609,78 @@ impl LiteClipApp {
             AppEvent::BusyDone => {
                 self.busy_label = None;
                 self.busy_progress = 0.0;
+            }
+            AppEvent::FfmpegReady(res) => {
+                self.busy_label = None;
+                self.busy_progress = 0.0;
+                match res {
+                    Ok(exe) => {
+                        self.ffmpeg_exe = Some(exe.clone());
+                        self.library.set_ffmpeg(Some(exe.clone()));
+                        self.recorder.start(&self.cfg, Some(&exe));
+                        self.refresh_clips();
+                        self.push_toast(
+                            "Video engine ready — background clipping active!",
+                            ToastKind::Success,
+                        );
+                    }
+                    Err(e) => {
+                        self.push_toast(
+                            format!("Video engine setup failed: {e}"),
+                            ToastKind::Error,
+                        );
+                    }
+                }
+            }
+            AppEvent::UpdateChecked(res, manual) => {
+                self.update_checking = false;
+                self.busy_label = None;
+                self.busy_progress = 0.0;
+                match res {
+                    Ok(updater::UpdateOutcome::Updated { version, exe_path }) => {
+                        if !manual && self.voice.status().connected {
+                            self.push_toast(
+                                format!("LiteClip v{version} downloaded — applies on next restart"),
+                                ToastKind::Info,
+                            );
+                            return;
+                        }
+                        self.push_toast(
+                            format!("Updated to LiteClip v{version} — restarting..."),
+                            ToastKind::Success,
+                        );
+                        self.shutdown();
+                        let mut cmd = std::process::Command::new(&exe_path);
+                        cmd.arg("--updated");
+                        if self.hidden_to_tray {
+                            cmd.arg("--minimized");
+                        }
+                        if let Err(e) = cmd.spawn() {
+                            self.push_toast(
+                                format!("Updated to v{version} (restart manually: {e})"),
+                                ToastKind::Info,
+                            );
+                        } else {
+                            self.should_exit = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    Ok(updater::UpdateOutcome::UpToDate) => {
+                        if manual {
+                            self.push_toast(
+                                format!("You're up to date (LiteClip v{})", updater::APP_VERSION),
+                                ToastKind::Success,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.push_toast(format!("Update check: {e}"), ToastKind::Error);
+                        } else {
+                            tracing::debug!("Auto-update check skipped: {e}");
+                        }
+                    }
+                }
             }
             AppEvent::DiscordCopyReady(res) => {
                 self.busy_label = None;

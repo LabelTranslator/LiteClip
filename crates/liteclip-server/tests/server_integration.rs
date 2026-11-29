@@ -1672,3 +1672,42 @@ async fn test_6_friends_search_username_squad_invite_and_dm_call() {
     let _ = bob_ws.close(None).await;
     h.server.shutdown().await;
 }
+
+#[tokio::test]
+async fn public_download_landing_and_redirect() {
+    let h = TestHarness::start().await;
+
+    let landing = h
+        .client
+        .get(format!("{}/", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(landing.status(), StatusCode::OK);
+    let html = landing.text().await.unwrap();
+    assert!(html.contains("Download LiteClip for Windows"));
+    assert!(html.contains("href=\"/download\""));
+
+    let no_redir = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let dl = no_redir
+        .get(format!("{}/download", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::TEMPORARY_REDIRECT);
+    let loc = dl
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        loc,
+        "https://github.com/LabelTranslator/LiteClip/releases/latest/download/LiteClip.exe"
+    );
+
+    h.server.shutdown().await;
+}

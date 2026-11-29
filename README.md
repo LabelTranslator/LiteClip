@@ -1,33 +1,26 @@
-# LiteClip (Rust Rewrite — v2.0.0)
+# LiteClip
 
-Native Rust rewrite of LiteClip with full v1.0.9 recording/editing parity plus **Squads & Albums** and embedded **Chat & Voice Calling** hosted on your Mac mini.
+Ultra-lightweight Rust desktop game clipper for Windows with **Squads & Albums**, **Friends by username**, and **embedded Chat & Voice Calling** (Opus + RNNoise) — built to replace heavy clippers and Discord while keeping your FPS high.
 
-## Workspace Layout
+**[Download LiteClip.exe](https://liteclip.labeltranslator.com/download)** (or visit **[liteclip.labeltranslator.com](https://liteclip.labeltranslator.com)**)
 
-- `crates/liteclip-protocol` — Shared REST/WebSocket models and 20-byte binary voice packet framing (`UDP` + `WebSocket` fallback).
-- `crates/liteclip-server` — Native Axum + SQLite WAL + HTTP Range (`206`) streaming + WebSocket hub + UDP/WS cross-bridged voice relay (deployed via `launchd` on Mac mini).
-- `crates/liteclip-core` — Config (`settings.txt` compatible), GPU encoder detection, DXGI-resilient MPEG-TS ring buffer, WASAPI + per-friend `VoiceTrackRecorder`, multi-segment `ClipSaver`, `library.json`-compatible Library, Share (`Copy for Discord`, `Get link`, `Trim`), Medal.tv importer, and native FFmpeg+CPAL multi-track `ClipPlayer`.
-- `crates/liteclip-net` — Async REST/WS client and pure-Rust real-time Voice Engine (`cpal` + `opus2`/`mousiki` + `nnnoiseless` RNNoise + VAD/PTT + JitterBuffer + UDP/WS dual transport).
-- `crates/liteclip-app` — Native `eframe`/`egui` GPU desktop app + Windows system tray & global hotkeys.
+Run `LiteClip.exe` — it installs itself automatically (no admin rights needed), downloads its video engine (FFmpeg) once on first start, and auto-updates itself whenever a new update is pushed.
 
-## Running
+## Features
 
-- **Desktop App:** `target\release\LiteClip.exe`
-  - Connects automatically out-of-the-box to **`https://liteclip.labeltranslator.com`** (no Tailscale or server config required for friends).
-  - Reads your existing `C:\Users\filip\Videos\LiteClip` library and `%APPDATA%\LiteClip\settings.txt` directly.
-  - Add friends by username in **Friends**, start 1-on-1 DM voice calls, or add friends directly to any Squad by username.
-  - Run headless diagnostics: `LiteClip.exe --smoke-test`
-  - Start hidden in system tray: `LiteClip.exe --minimized`
-- **Mac mini Server + Cloudflare Tunnel (`launchd`):**
-  - Server service: `~/Library/LaunchAgents/com.liteclip.server.plist` (`~/liteclip-server/target/release/liteclip-server`)
-  - Tunnel service: `~/Library/LaunchAgents/com.liteclip.tunnel.plist` (`https://liteclip.labeltranslator.com` -> `http://127.0.0.1:8480`)
-  - Data & Logs: `~/liteclip-data/` (`liteclip.db`, `clips/`, `thumbs/`, `attachments/`, `server.log`)
+- **Low-RAM Native Rust Engine**: Hardware-encoded gameplay replay buffer (NVIDIA NVENC, AMD AMF, Intel QSV) with separate Game, Discord/Chat, Mic, and per-friend `Voice: <Name>` audio tracks.
+- **Instant Hotkeys**: **F8** saves a 720p clip, **Shift+F8** saves full quality. Customize up to 6 hotkeys with per-hotkey lengths.
+- **Multi-Track Timeline Editor**: Watch, trim, mix individual audio tracks, rename, favorite, search, copy for Discord (`Ctrl+V`), get shareable links, or import Medal clips.
+- **Friends & Direct Calls**: Create a username in 5 seconds, add friends by username, DM them, or jump into a 1-on-1 low-latency voice call.
+- **Squads & Albums**: Create Squads with your friends, organize shared clips into Albums, react, comment, and chat or hang out in persistent voice rooms.
+- **Automatic Updates**: Pushes to `main` automatically build and publish a new GitHub Release via GitHub Actions, and every installed LiteClip updates itself automatically.
 
-## Building & Testing
+## First Start
 
-```powershell
-cargo test --workspace
-cargo build --release -p liteclip-app
-# Live Mac mini E2E test over Tailscale:
-cargo test -p liteclip-net --test live_macmini_e2e -- --ignored --nocapture
-```
+Windows may show **"Windows protected your PC"** because LiteClip isn't code-signed. Click **More info** -> **Run anyway**.
+
+On first launch, LiteClip automatically downloads its video engine (FFmpeg, ~83 MB) once.
+
+## Uninstall
+
+Windows Settings -> Apps -> **LiteClip** -> Uninstall. Your clips stay safely in `Videos\LiteClip`.

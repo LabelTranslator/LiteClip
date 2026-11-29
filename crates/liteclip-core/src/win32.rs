@@ -138,7 +138,10 @@ mod imp {
     use std::path::Path;
     use std::process::Child;
     use std::sync::OnceLock;
-    use windows::Win32::Foundation::{CloseHandle, FALSE, GlobalFree, HANDLE, HWND, POINT, TRUE};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, FALSE, GetLastError, GlobalFree, HANDLE, HWND, LPARAM,
+        POINT, TRUE, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+    };
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW,
@@ -160,15 +163,19 @@ mod imp {
     use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
     use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_SZ,
-        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_SZ,
+        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW,
+        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::System::Threading::{
-        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, OpenProcess, PROCESS_TERMINATE,
-        SetPriorityClass, TerminateProcess,
+        BELOW_NORMAL_PRIORITY_CLASS, CreateEventW, CreateMutexW, EVENT_MODIFY_STATE,
+        GetCurrentProcess, OpenEventW, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        SetEvent, SetPriorityClass, TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::UI::Shell::DROPFILES;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, FindWindowW, HWND_MESSAGE, PostMessageW, WM_CLOSE,
+    };
     use windows::core::{PCSTR, PCWSTR, w};
 
     const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x1;
@@ -771,6 +778,218 @@ mod imp {
                 != 0
         }
     }
+
+    /// Asks any other running `LiteClip.exe` instance (including legacy C# v1.x) to exit cleanly
+    /// and waits for its process handle to close so `LiteClip.exe` can be replaced safely.
+    pub fn stop_other_liteclip_instances() {
+        const WM_LEGACY_EXIT: u32 = 0x8000 + 3; // C# MsgWindow.WM_EXIT
+        unsafe {
+            if let Ok(hwnd) = FindWindowExW(
+                Some(HWND_MESSAGE),
+                None,
+                PCWSTR::null(),
+                w!("LiteClipMsgWindow"),
+            ) && !hwnd.is_invalid()
+            {
+                let _ = PostMessageW(Some(hwnd), WM_LEGACY_EXIT, WPARAM(0), LPARAM(0));
+            }
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LiteClip"))
+                && !hwnd.is_invalid()
+            {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+
+        let me = std::process::id();
+        let pids = list_pids_named("LiteClip.exe", me);
+        for pid in pids {
+            unsafe {
+                if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) {
+                    if WaitForSingleObject(h, 6_000) != WAIT_OBJECT_0 {
+                        let _ = TerminateProcess(h, 0);
+                        let _ = WaitForSingleObject(h, 3_000);
+                    }
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    fn list_pids_named(exe_name: &str, exclude_pid: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return out;
+            };
+            let mut pe = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut pe).is_ok() {
+                loop {
+                    if pe.th32ProcessID != exclude_pid
+                        && utf16_slice_to_string(&pe.szExeFile).eq_ignore_ascii_case(exe_name)
+                    {
+                        out.push(pe.th32ProcessID);
+                    }
+                    if Process32NextW(snap, &mut pe).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        out
+    }
+
+    /// Creates a Windows `.lnk` shortcut via WScript.Shell without showing a console window.
+    pub fn create_shortcut(
+        link_path: &Path,
+        target_exe: &Path,
+        working_dir: &Path,
+        description: &str,
+    ) -> Result<()> {
+        fn ps_escape(s: &str) -> String {
+            s.replace('\'', "''")
+        }
+        let script = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $sc = $ws.CreateShortcut('{}'); \
+             $sc.TargetPath = '{}'; \
+             $sc.WorkingDirectory = '{}'; \
+             $sc.Description = '{}'; \
+             $sc.Save()",
+            ps_escape(&link_path.to_string_lossy()),
+            ps_escape(&target_exe.to_string_lossy()),
+            ps_escape(&working_dir.to_string_lossy()),
+            ps_escape(description),
+        );
+        let status = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(crate::ffmpeg::CREATE_NO_WINDOW)
+            .status()
+            .context("failed to run powershell for shortcut creation")?;
+        if !status.success() {
+            return Err(anyhow!("shortcut creation exited with {status}"));
+        }
+        Ok(())
+    }
+
+    /// Writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\LiteClip` for Windows Apps list.
+    pub fn write_uninstall_entry(exe_path: &Path, install_dir: &Path, version: &str) -> Result<()> {
+        unsafe {
+            let mut hkey = HKEY::default();
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LiteClip"),
+                None,
+                None,
+                Default::default(),
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .ok()
+            .context("Failed to open Uninstall registry key")?;
+
+            let set_sz = |name: PCWSTR, val: &str| {
+                let wide = to_wide_null(OsStr::new(val));
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                let _ = RegSetValueExW(hkey, name, None, REG_SZ, Some(bytes));
+            };
+            let set_dword = |name: PCWSTR, val: u32| {
+                let bytes = val.to_le_bytes();
+                let _ = RegSetValueExW(hkey, name, None, REG_DWORD, Some(&bytes));
+            };
+
+            let exe_s = exe_path.to_string_lossy();
+            let dir_s = install_dir.to_string_lossy();
+            set_sz(w!("DisplayName"), "LiteClip");
+            set_sz(w!("DisplayVersion"), version);
+            set_sz(w!("Publisher"), "LiteClip");
+            set_sz(w!("DisplayIcon"), &exe_s);
+            set_sz(w!("InstallLocation"), &dir_s);
+            set_sz(w!("UninstallString"), &format!("\"{exe_s}\" --uninstall"));
+            set_dword(w!("NoModify"), 1);
+            set_dword(w!("NoRepair"), 1);
+            set_dword(w!("EstimatedSize"), 115_000);
+
+            let _ = RegCloseKey(hkey);
+            Ok(())
+        }
+    }
+
+    /// Removes the per-user Uninstall registry entry.
+    pub fn remove_uninstall_entry() {
+        unsafe {
+            let _ = RegDeleteKeyW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LiteClip"),
+            );
+        }
+    }
+
+    static INSTANCE_MUTEX: OnceLock<isize> = OnceLock::new();
+    static SHOW_WINDOW_EVENT: OnceLock<isize> = OnceLock::new();
+
+    /// Acquires the process-wide single-instance mutex (`LiteClip_SingleInstance`).
+    /// Returns `true` if this instance should run, or `false` if another instance is already running
+    /// (after signaling it to show and focus its window).
+    pub fn acquire_single_instance(wait_ms: u32) -> bool {
+        unsafe {
+            let Ok(h) = CreateMutexW(None, true, w!("LiteClip_SingleInstance")) else {
+                return true;
+            };
+            let already = GetLastError() == ERROR_ALREADY_EXISTS;
+            if already {
+                let waited = WaitForSingleObject(h, wait_ms);
+                if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+                    let _ = CloseHandle(h);
+                    // Signal running instance to show its window.
+                    if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, w!("Local\\LiteClip_ShowWindow")) {
+                        let _ = SetEvent(ev);
+                        let _ = CloseHandle(ev);
+                    }
+                    // Also notify legacy C# MsgWindow if an old copy is still open.
+                    const WM_LEGACY_LIBRARY: u32 = 0x8000 + 2;
+                    if let Ok(hwnd) = FindWindowExW(
+                        Some(HWND_MESSAGE),
+                        None,
+                        PCWSTR::null(),
+                        w!("LiteClipMsgWindow"),
+                    ) && !hwnd.is_invalid()
+                    {
+                        let _ = PostMessageW(Some(hwnd), WM_LEGACY_LIBRARY, WPARAM(0), LPARAM(0));
+                    }
+                    return false;
+                }
+            }
+            let _ = INSTANCE_MUTEX.set(h.0 as isize);
+            if let Ok(ev) = CreateEventW(None, false, false, w!("Local\\LiteClip_ShowWindow")) {
+                let _ = SHOW_WINDOW_EVENT.set(ev.0 as isize);
+            }
+            true
+        }
+    }
+
+    /// Returns `true` once whenever a second `LiteClip.exe` launch asks this instance to show its window.
+    pub fn poll_show_window_event() -> bool {
+        let Some(&raw) = SHOW_WINDOW_EVENT.get() else {
+            return false;
+        };
+        if raw == 0 {
+            return false;
+        }
+        unsafe { WaitForSingleObject(HANDLE(raw as *mut _), 0) == WAIT_OBJECT_0 }
+    }
 }
 
 #[cfg(not(windows))]
@@ -826,14 +1045,38 @@ mod imp {
     pub fn is_vk_down(_vk: u32) -> bool {
         false
     }
+    pub fn stop_other_liteclip_instances() {}
+    pub fn create_shortcut(
+        _link_path: &Path,
+        _target_exe: &Path,
+        _working_dir: &Path,
+        _description: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+    pub fn write_uninstall_entry(
+        _exe_path: &Path,
+        _install_dir: &Path,
+        _version: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+    pub fn remove_uninstall_entry() {}
+    pub fn acquire_single_instance(_wait_ms: u32) -> bool {
+        true
+    }
+    pub fn poll_show_window_event() -> bool {
+        false
+    }
 }
 
 pub use imp::{
-    copy_file_to_clipboard, copy_text_to_clipboard, dark_title_bar, display_height_for,
-    enum_gpu_vendors, find_process_tree_root, is_vk_down, kill_with_me, max_refresh_rate,
-    play_clipped_sound, play_error_sound, process_memory_mb, read_medal_clip_folders,
-    refresh_rate_for, set_autostart, set_below_normal_priority, set_hidden_attr, show_in_folder,
-    terminate_pid, windows_build,
+    acquire_single_instance, copy_file_to_clipboard, copy_text_to_clipboard, create_shortcut,
+    dark_title_bar, display_height_for, enum_gpu_vendors, find_process_tree_root, is_vk_down,
+    kill_with_me, max_refresh_rate, play_clipped_sound, play_error_sound, poll_show_window_event,
+    process_memory_mb, read_medal_clip_folders, refresh_rate_for, remove_uninstall_entry,
+    set_autostart, set_below_normal_priority, set_hidden_attr, show_in_folder,
+    stop_other_liteclip_instances, terminate_pid, windows_build, write_uninstall_entry,
 };
 
 /// Re-export helper for tests checking tone generation.

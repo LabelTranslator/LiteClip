@@ -9,7 +9,7 @@ mod views;
 use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
-use liteclip_core::{Config, Ffmpeg, Library, VoiceTrackRecorder, clock, win32};
+use liteclip_core::{Config, Ffmpeg, Library, VoiceTrackRecorder, clock, updater, win32};
 use liteclip_net::{SquadClient, VoiceEngine};
 
 use crate::state::{LiteClipApp, NavTab, ToastKind};
@@ -26,7 +26,34 @@ fn main() -> anyhow::Result<()> {
     if args.iter().any(|a| a == "--smoke-test") {
         return run_smoke_test();
     }
-    let start_minimized = args.iter().any(|a| a == "--minimized" || a == "--tray");
+    if args.iter().any(|a| a == "--uninstall") {
+        updater::uninstall_self();
+        return Ok(());
+    }
+
+    // When a friend downloads LiteClip.exe and runs it from Downloads/Desktop, cleanly install it
+    // into %LOCALAPPDATA%\Programs\LiteClip\LiteClip.exe (stripping Mark-of-the-Web, creating Start Menu
+    // shortcut, enabling autostart on first install) and launch the installed copy.
+    let portable = args.iter().any(|a| a == "--portable" || a == "--no-install");
+    #[cfg(all(windows, not(debug_assertions)))]
+    if !portable && !updater::is_dev_target_build() && !updater::is_installed_copy() {
+        match updater::install_from_downloaded_copy() {
+            Ok(_) => return Ok(()),
+            Err(e) => tracing::warn!("self-install skipped: {e:#}"),
+        }
+    }
+    let _ = portable;
+
+    let just_updated = args.iter().any(|a| a == "--updated");
+    let first_run = args.iter().any(|a| a == "--first-run");
+    let wait_ms = if just_updated || first_run { 15_000 } else { 0 };
+    if !win32::acquire_single_instance(wait_ms) {
+        return Ok(());
+    }
+
+    let start_minimized = args
+        .iter()
+        .any(|a| a == "--minimized" || a == "--tray" || a == "--autostart");
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("LiteClip")
@@ -49,7 +76,7 @@ fn main() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let app = LiteClipApp::new(start_minimized);
+            let app = LiteClipApp::new(start_minimized, just_updated);
             app.theme.apply(&cc.egui_ctx);
             apply_dark_titlebar(cc);
             Ok(Box::new(app))
@@ -87,7 +114,7 @@ fn run_smoke_test() -> anyhow::Result<()> {
     let ram_mb = win32::process_memory_mb();
     let st = voice.status();
     println!("LITECLIP_SMOKE_OK");
-    println!("  version: 2.0.0 (Rust Native)");
+    println!("  version: {} (Rust Native)", updater::APP_VERSION);
     println!("  clips_folder: {}", cfg.clips_folder.display());
     println!("  clips_indexed: {}", clips.len());
     println!(

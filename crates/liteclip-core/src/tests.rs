@@ -835,3 +835,36 @@ fn medal_jsonb_decoder_and_is_named() {
     assert!(is_named(Some("☝️One Tap  crazy"), false));
     assert!(is_named(Some("crazy 6 block clutch"), false));
 }
+
+#[test]
+fn extracts_ffmpeg_binary_from_nested_zip_archive() {
+    use std::io::Write;
+    let tmp = TempDir::new().unwrap();
+    let zip_path = tmp.path().join("ffmpeg.zip");
+    let dest_exe = tmp
+        .path()
+        .join("out")
+        .join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("ffmpeg-8.1.1/README.txt", opts).unwrap();
+        writer.write_all(b"readme").unwrap();
+        let bin_name = if cfg!(windows) {
+            "ffmpeg-8.1.1/bin/ffmpeg.exe"
+        } else {
+            "ffmpeg-8.1.1/bin/ffmpeg"
+        };
+        writer.start_file(bin_name, opts).unwrap();
+        writer.write_all(b"MZ-fake-ffmpeg-binary-payload").unwrap();
+        writer.finish().unwrap();
+    }
+
+    crate::ffmpeg::extract_ffmpeg_from_zip(&zip_path, &dest_exe).unwrap();
+    assert_eq!(
+        std::fs::read(&dest_exe).unwrap(),
+        b"MZ-fake-ffmpeg-binary-payload"
+    );
+}

@@ -1,10 +1,11 @@
 use crate::clock;
-use crate::config::Config;
+use crate::config::{Config, replace_file};
 use crate::win32;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
+use sha2::{Digest, Sha256};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -16,6 +17,13 @@ use std::os::windows::process::CommandExt;
 
 /// Windows creation flag to hide console windows when spawning FFmpeg.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Permanent GitHub Release archive hosting the prebuilt Windows FFmpeg 8.1.1 binary.
+pub const FFMPEG_ZIP_URL: &str =
+    "https://github.com/LabelTranslator/LiteClip/releases/download/ffmpeg-8.1.1/ffmpeg-8.1.1-win64.zip";
+pub const FFMPEG_ZIP_SHA256: &str =
+    "2c680983b8dab11ba75738a02955b385267b2f61fef4105223154ee4b2593299";
+pub const FFMPEG_ZIP_BYTES: u64 = 87_024_629;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaInfo {
@@ -72,6 +80,86 @@ impl Ffmpeg {
             }
         }
         None
+    }
+
+    /// Downloads, SHA-256 verifies, and extracts the bundled FFmpeg binary on first launch.
+    pub fn download_bundled(on_progress: &dyn Fn(&str, f32)) -> Result<PathBuf> {
+        let dest = Self::bundled_path();
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create {}", dir.display()))?;
+        }
+        let tmp_zip = dest.with_file_name("ffmpeg-download.zip.tmp");
+        let _ = std::fs::remove_file(&tmp_zip);
+
+        on_progress("Downloading video engine (first launch only)...", 0.01);
+
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(format!("LiteClip/{}", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .context("failed to build HTTP client for FFmpeg download")?;
+
+        let mut resp = client
+            .get(FFMPEG_ZIP_URL)
+            .send()
+            .context("failed to download FFmpeg archive")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "FFmpeg download failed with HTTP {}",
+                resp.status()
+            ));
+        }
+
+        let total = resp.content_length().unwrap_or(FFMPEG_ZIP_BYTES).max(1);
+        let mut out_file = std::fs::File::create(&tmp_zip)
+            .with_context(|| format!("failed to create {}", tmp_zip.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut downloaded = 0u64;
+        let mut last_pct = 0i32;
+
+        loop {
+            let n = resp.read(&mut buf).context("interrupted downloading FFmpeg")?;
+            if n == 0 {
+                break;
+            }
+            out_file.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            downloaded = downloaded.saturating_add(n as u64);
+            let frac = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+            let pct = (frac * 90.0) as i32;
+            if pct > last_pct {
+                last_pct = pct;
+                on_progress(
+                    &format!(
+                        "Downloading video engine ({:.0} / {:.0} MB)...",
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        total as f64 / (1024.0 * 1024.0),
+                    ),
+                    frac * 0.90,
+                );
+            }
+        }
+        out_file.flush()?;
+        drop(out_file);
+
+        let digest = hex::encode(hasher.finalize());
+        if !digest.eq_ignore_ascii_case(FFMPEG_ZIP_SHA256) {
+            let _ = std::fs::remove_file(&tmp_zip);
+            return Err(anyhow!(
+                "FFmpeg download integrity check failed (expected {FFMPEG_ZIP_SHA256}, got {digest})"
+            ));
+        }
+
+        on_progress("Extracting video engine...", 0.94);
+        let extract_res = extract_ffmpeg_from_zip(&tmp_zip, &dest);
+        let _ = std::fs::remove_file(&tmp_zip);
+        extract_res?;
+
+        on_progress("Video engine ready!", 1.0);
+        Ok(dest)
     }
 
     /// Runs an FFmpeg command hidden, attached to the Job Object, at below-normal priority,
@@ -303,4 +391,46 @@ impl Ffmpeg {
             trimmed.to_string()
         }
     }
+}
+
+/// Extracts `ffmpeg.exe` (or `ffmpeg` on non-Windows) from a release archive atomically into `dest_exe`.
+pub(crate) fn extract_ffmpeg_from_zip(zip_path: &Path, dest_exe: &Path) -> Result<()> {
+    let file = std::fs::File::open(zip_path)
+        .with_context(|| format!("failed to open archive {}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("invalid FFmpeg zip archive")?;
+
+    let target_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut found_idx = None;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().replace('\\', "/");
+        let file_part = name.rsplit('/').next().unwrap_or(&name);
+        if file_part.eq_ignore_ascii_case(target_name) {
+            found_idx = Some(i);
+            break;
+        }
+    }
+
+    let idx = found_idx.ok_or_else(|| anyhow!("{target_name} not found inside archive"))?;
+    let mut entry = archive.by_index(idx)?;
+
+    if let Some(dir) = dest_exe.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp_exe = dest_exe.with_file_name(format!("{target_name}.tmp"));
+    let _ = std::fs::remove_file(&tmp_exe);
+
+    {
+        let mut out = std::fs::File::create(&tmp_exe)
+            .with_context(|| format!("failed to create {}", tmp_exe.display()))?;
+        std::io::copy(&mut entry, &mut out)?;
+        out.flush()?;
+    }
+
+    replace_file(&tmp_exe, dest_exe)
+        .with_context(|| format!("failed to place {}", dest_exe.display()))?;
+    Ok(())
 }

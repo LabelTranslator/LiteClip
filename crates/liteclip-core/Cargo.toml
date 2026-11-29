@@ -20,6 +20,7 @@ cpal = "0.15"
 trash = "5"
 dirs = "6"
 parking_lot = "0.12"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 
 [target.'cfg(windows)'.dependencies]

@@ -11,7 +11,7 @@ use axum::http::header::{
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use liteclip_protocol::{
@@ -145,6 +145,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES));
 
     Router::new()
+        .route("/", get(download_landing_page))
+        .route("/download", get(download_latest_redirect))
         .route("/api/health", get(health))
         // Auth
         .route("/api/auth/register", post(register))
@@ -1541,4 +1543,114 @@ async fn add_squad_member(
     }
     let detail = state.build_squad_detail(&squad_id)?;
     Ok(Json(detail))
+}
+
+// ---- Public Download Page & Redirect ----
+
+const LATEST_DOWNLOAD_URL: &str =
+    "https://github.com/LabelTranslator/LiteClip/releases/latest/download/LiteClip.exe";
+const RELEASES_PAGE_URL: &str = "https://github.com/LabelTranslator/LiteClip/releases/latest";
+
+async fn download_latest_redirect() -> Redirect {
+    Redirect::temporary(LATEST_DOWNLOAD_URL)
+}
+
+async fn download_landing_page() -> Html<String> {
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiteClip — Fast Game Clipper, Squads &amp; Voice</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; min-height: 100vh; background: #0e0f12; color: #f3f4f6;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+  }}
+  .card {{
+    width: 100%; max-width: 560px; background: #15171d;
+    border: 1px solid #262936; border-radius: 18px; padding: 34px 32px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  }}
+  .brand {{
+    display: flex; align-items: center; gap: 10px; margin-bottom: 14px;
+  }}
+  .dot {{
+    width: 12px; height: 12px; border-radius: 999px; background: #e5484d;
+    box-shadow: 0 0 14px rgba(229, 72, 77, 0.7);
+  }}
+  h1 {{ margin: 0; font-size: 1.7rem; font-weight: 700; letter-spacing: -0.02em; }}
+  .tag {{
+    margin-left: auto; font-size: 0.78rem; padding: 4px 10px; border-radius: 999px;
+    background: #22171b; color: #ff8b8f; border: 1px solid #482329;
+  }}
+  .sub {{
+    margin: 0 0 24px; color: #9ca3af; font-size: 0.98rem; line-height: 1.5;
+  }}
+  .btn {{
+    display: block; width: 100%; text-align: center; text-decoration: none;
+    background: #e5484d; color: #fff; font-weight: 600; font-size: 1.05rem;
+    padding: 14px 20px; border-radius: 12px;
+    transition: background 120ms ease, transform 120ms ease;
+  }}
+  .btn:hover {{ background: #f0555a; transform: translateY(-1px); }}
+  .alt {{
+    display: block; text-align: center; margin-top: 10px;
+    font-size: 0.85rem; color: #8c93a4; text-decoration: none;
+  }}
+  .alt:hover {{ color: #d1d5db; }}
+  .steps {{
+    margin: 26px 0 0; padding: 20px 0 0; border-top: 1px solid #262936;
+    display: grid; gap: 12px;
+  }}
+  .step {{
+    display: flex; gap: 12px; align-items: flex-start; font-size: 0.92rem; color: #d1d5db;
+  }}
+  .num {{
+    flex: 0 0 auto; width: 24px; height: 24px; border-radius: 999px;
+    background: #1e212b; border: 1px solid #323747; color: #f3f4f6;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 0.8rem; font-weight: 600;
+  }}
+  .note {{
+    margin-top: 20px; padding: 12px 14px; border-radius: 10px;
+    background: #111319; border: 1px solid #222531; color: #9ca3af;
+    font-size: 0.84rem; line-height: 1.45;
+  }}
+  code {{
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    background: #1d202a; padding: 1px 6px; border-radius: 5px; color: #f3f4f6;
+  }}
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <span class="dot"></span>
+      <h1>LiteClip</h1>
+      <span class="tag">Windows · Auto-Updates</span>
+    </div>
+    <p class="sub">
+      Ultra-lightweight Rust game clipper with Squads, Albums, Chat &amp; low-latency Voice Calls
+      — built to replace heavy clippers and Discord while keeping your FPS high.
+    </p>
+    <a class="btn" href="/download">Download LiteClip for Windows (LiteClip.exe)</a>
+    <a class="alt" href="{RELEASES_PAGE_URL}">View release notes on GitHub</a>
+    <div class="steps">
+      <div class="step"><span class="num">1</span><span>Run <code>LiteClip.exe</code> — it installs itself automatically (no admin rights needed) and fetches its video engine on first start.</span></div>
+      <div class="step"><span class="num">2</span><span>Open <strong>Friends</strong>, <strong>Squads</strong>, or <strong>Chat &amp; Voice</strong> and pick a username to create your account.</span></div>
+      <div class="step"><span class="num">3</span><span>Add your friends by username, hop into voice, and press <code>F8</code> to clip with per-friend audio tracks.</span></div>
+    </div>
+    <div class="note">
+      If Windows SmartScreen shows <em>&ldquo;Windows protected your PC&rdquo;</em>, click <strong>More info</strong> &rarr; <strong>Run anyway</strong>. LiteClip updates itself automatically whenever a new version is pushed.
+    </div>
+  </main>
+</body>
+</html>"#
+    );
+    Html(html)
 }

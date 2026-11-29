@@ -402,15 +402,21 @@ pub fn draw_settings_view(app: &mut LiteClipApp, ctx: &egui::Context, ui: &mut U
                     .recorder
                     .encoder_vendor(&app.cfg)
                     .unwrap_or("Auto-detecting");
-                ui.label(
-                    RichText::new(format!(
-                        "LiteClip v2.0.0 (Rust Native) · GPU Encoder: {enc} · Windows Build {} · Process RAM: {:.1} MB",
-                        win32::windows_build(),
-                        app.ram_mb
-                    ))
-                    .size(11.5)
-                    .color(theme.text3),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "LiteClip v{} (Rust Native) · GPU Encoder: {enc} · Windows Build {} · Process RAM: {:.1} MB",
+                            liteclip_core::updater::APP_VERSION,
+                            win32::windows_build(),
+                            app.ram_mb
+                        ))
+                        .size(11.5)
+                        .color(theme.text3),
+                    );
+                    if ui.add(subtle_button(&theme, "Check for Updates")).clicked() {
+                        app.check_for_updates_now();
+                    }
+                });
             });
         });
 }

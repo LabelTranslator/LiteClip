@@ -8,6 +8,7 @@ pub mod library;
 pub mod medal;
 pub mod player;
 pub mod share;
+pub mod updater;
 pub mod video_capture;
 pub mod win32;
 
