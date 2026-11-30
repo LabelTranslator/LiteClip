@@ -2347,7 +2347,7 @@ function createMock() {
   const settings = {
     hotkeys: [{ key: 'F8', seconds: 30, quality: '720p' }, { key: 'Shift+F8', seconds: 30, quality: 'full' }], fps: +(/fps(\d+)/.exec(location.hash)?.[1] ?? 60),
     mic: true, discord: true, squadSync: true, squadCode: 'k4m9-x2p7-q8wr', squadName: 'filip', maxStorageGB: 20, quality: 'high', startWithWindows: true, clipsFolder: 'C:\\Users\\me\\Videos\\LiteClip', linkExpiry: '24h', accent: '#e5484d',
-    serverUrl: 'https://liteclip.labeltranslator.com', voiceNoiseSuppression: true, voiceVadThresholdDb: -42, voicePushToTalk: false, voicePttKey: 'V', voiceInputDevice: '', voiceOutputDevice: '', voiceOutputVolume: 1,
+    serverUrl: 'https://liteclip.labeltranslator.com', voiceNoiseSuppression: true, voiceAutoGain: true, voiceInputGain: 1, voiceVadThresholdDb: -50, voicePushToTalk: false, voicePttKey: 'V', voiceInputDevice: '', voiceOutputDevice: '', voiceOutputVolume: 1,
   };
   const recText = () => `Recording – last ${Math.max(...settings.hotkeys.map(k => k.seconds))} s`; // the buffer keeps the longest
   const squadPeers = ['fendo', 'bajciboss', '2muff'];
@@ -2358,7 +2358,7 @@ function createMock() {
     return { state: 'connected', text: `Connected · ${squadPeers.length} friends online: ${squadPeers.join(', ')}`, peers: [...squadPeers] };
   };
   const state = {
-    version: '2.2.0', recording: { state: 'recording', text: recText() }, encoder: 'NVIDIA', storage: { usedBytes: 0, capBytes: 0 }, settings, medal: null,
+    version: '2.3.0', recording: { state: 'recording', text: recText() }, encoder: 'NVIDIA', storage: { usedBytes: 0, capBytes: 0 }, settings, medal: null,
     squad: buildSquadState(),
     display: { refreshHz: 270, matchFps: 135 },
   };

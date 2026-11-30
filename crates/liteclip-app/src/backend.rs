@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use liteclip_core::{
     ClipEntry, Config, Ffmpeg, Library, MedalClip, TimelineData, clock, medal, updater, win32,
 };
-use liteclip_net::{SquadClient, VoiceEngine, WsHandle, WsIncoming};
+use liteclip_net::{CallTonePlayer, SquadClient, VoiceEngine, WsHandle, WsIncoming};
 use liteclip_protocol::{ServerEvent, UserPublic, VoiceRoomState};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ pub enum UserEvent {
         accent_changed: bool,
     },
     ShowWindow(Option<String>),
+    IncomingCallWake,
     CloseWindowNow,
     QuitForUpdate(PathBuf),
     Tick,
@@ -65,6 +66,9 @@ pub struct AppBackend {
     pub voice_rooms: Mutex<HashMap<String, VoiceRoomState>>,
     pub active_voice_label: Mutex<Option<String>>,
     pub active_voice_squad_id: Mutex<Option<String>>,
+    pub pending_incoming_call: Mutex<Option<Value>>,
+    pub dnd: AtomicBool,
+    pub tones: CallTonePlayer,
 
     // Medal background import state
     pub medal_scan_cache: Mutex<Option<Vec<MedalClip>>>,
@@ -131,6 +135,9 @@ impl AppBackend {
             voice_rooms: Mutex::new(HashMap::new()),
             active_voice_label: Mutex::new(None),
             active_voice_squad_id: Mutex::new(None),
+            pending_incoming_call: Mutex::new(None),
+            dnd: AtomicBool::new(false),
+            tones: CallTonePlayer::new(),
             medal_scan_cache: Mutex::new(None),
             medal_job: Mutex::new(None),
             medal_cancel: Arc::new(AtomicBool::new(false)),
@@ -321,9 +328,20 @@ impl AppBackend {
             "account": me,
             "wsConnected": self.ws_connected.load(Ordering::Relaxed),
             "voice": self.voice_status_json(),
+            "incomingCall": self.pending_incoming_call.lock().clone(),
             "update": update,
             "ramMb": (win32::process_memory_mb() * 10.0).round() / 10.0,
         })
+    }
+
+    pub fn output_device_opt(&self) -> Option<String> {
+        let dev = self.cfg.lock().voice_output_device.trim().to_string();
+        (!dev.is_empty()).then_some(dev)
+    }
+
+    pub fn clear_incoming_call(&self) {
+        *self.pending_incoming_call.lock() = None;
+        self.tones.stop_ring();
     }
 
     pub fn voice_status_json(&self) -> Value {
@@ -462,7 +480,10 @@ impl AppBackend {
                 udp_voice_port,
                 participants,
             } => {
+                self.clear_incoming_call();
                 let squad_id = self.active_voice_squad_id.lock().clone();
+                let is_dm_call = squad_id.is_none();
+                let waiting_for_peer = is_dm_call && participants.len() <= 1;
                 self.voice_rooms.lock().insert(
                     channel_id.clone(),
                     VoiceRoomState {
@@ -481,6 +502,12 @@ impl AppBackend {
                         participants.clone(),
                         ws,
                     );
+                }
+                let out_dev = self.output_device_opt();
+                if waiting_for_peer {
+                    self.tones.start_outgoing(out_dev);
+                } else {
+                    self.tones.play_join(out_dev);
                 }
                 self.send_event("voiceState", self.voice_status_json());
             }
@@ -513,6 +540,9 @@ impl AppBackend {
                     entry.participants.push(participant.clone());
                 }
                 if self.voice.status().channel_id.as_deref() == Some(channel_id.as_str()) {
+                    // Friend picked up our call or joined our voice channel!
+                    self.tones.stop_ring();
+                    self.tones.play_join(self.output_device_opt());
                     self.voice.peer_joined(participant.clone());
                 }
                 self.send_event("voiceState", self.voice_status_json());
@@ -522,13 +552,58 @@ impl AppBackend {
                 user_id,
                 speaker_id,
             } => {
+                let mut room_now_empty = false;
                 if let Some(room) = self.voice_rooms.lock().get_mut(channel_id) {
                     room.participants.retain(|p| p.user_id != *user_id);
+                    room_now_empty = room.participants.is_empty();
+                }
+                if room_now_empty {
+                    let cancel_ring = self
+                        .pending_incoming_call
+                        .lock()
+                        .as_ref()
+                        .and_then(|v| v.get("channel_id"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|cid| cid == channel_id);
+                    if cancel_ring {
+                        self.clear_incoming_call();
+                    }
                 }
                 if self.voice.status().channel_id.as_deref() == Some(channel_id.as_str()) {
+                    self.tones.play_leave(self.output_device_opt());
                     self.voice.peer_left(user_id, *speaker_id);
                 }
                 self.send_event("voiceState", self.voice_status_json());
+            }
+            ServerEvent::IncomingCall {
+                channel_id,
+                channel_name,
+                is_group,
+                caller,
+            } => {
+                if self.voice.status().channel_id.as_deref() != Some(channel_id.as_str()) {
+                    let payload = json!({
+                        "type": "incoming_call",
+                        "channel_id": channel_id,
+                        "channel_name": channel_name,
+                        "is_group": is_group,
+                        "caller": caller,
+                    });
+                    *self.pending_incoming_call.lock() = Some(payload);
+                    if !self.dnd.load(Ordering::Relaxed) {
+                        self.tones.start_incoming(self.output_device_opt());
+                        if let Some(ref p) = *self.proxy.lock() {
+                            let _ = p.send_event(UserEvent::IncomingCallWake);
+                        }
+                    }
+                }
+            }
+            ServerEvent::CallDeclined { channel_id, .. } => {
+                if self.voice.status().channel_id.as_deref() == Some(channel_id.as_str())
+                    && self.voice.status().peers.is_empty()
+                {
+                    self.tones.stop_ring();
+                }
             }
             ServerEvent::VoiceUserUpdated {
                 channel_id,
@@ -763,6 +838,8 @@ impl AppBackend {
 
 pub fn apply_voice_config(voice: &VoiceEngine, cfg: &Config) {
     voice.set_noise_suppression(cfg.voice_noise_suppression);
+    voice.set_auto_gain_control(cfg.voice_auto_gain);
+    voice.set_input_gain(cfg.voice_input_gain);
     voice.set_vad_threshold(cfg.voice_vad_threshold_db);
     voice.set_push_to_talk(cfg.voice_push_to_talk);
     voice.set_master_volume(cfg.voice_output_volume);
@@ -914,6 +991,8 @@ pub fn settings_to_json(cfg: &Config) -> Value {
         // Extended Squads & Voice settings
         "serverUrl": cfg.server_url,
         "voiceNoiseSuppression": cfg.voice_noise_suppression,
+        "voiceAutoGain": cfg.voice_auto_gain,
+        "voiceInputGain": cfg.voice_input_gain,
         "voiceVadThresholdDb": cfg.voice_vad_threshold_db,
         "voicePushToTalk": cfg.voice_push_to_talk,
         "voicePttKey": cfg.voice_ptt_key,

@@ -1316,61 +1316,140 @@ label.set-row { cursor: pointer; }
 .sq-stage-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
 .sq-stage .topbar { height: 56px; }
 
-/* Live DM / Group Call Strip */
-.call-strip {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
-  padding: 14px 22px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--green) 10%, var(--surface)) 0%, var(--surface) 100%);
-  border-bottom: 1px solid color-mix(in srgb, var(--green) 24%, var(--border));
+/* Discord-style Dark Call Stage inside DM / Group Chat (with LiteClip touch) */
+@keyframes ringHalo {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--green) 55%, transparent); }
+  70% { box-shadow: 0 0 0 14px rgb(70 214 143 / 0); }
+  100% { box-shadow: 0 0 0 0 rgb(70 214 143 / 0); }
 }
-.call-strip-left { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; min-width: 0; }
-.call-peers { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+@keyframes callPulse {
+  0%, 100% { box-shadow: 0 0 0 2.5px #07080b, 0 0 0 5px rgb(255 255 255 / .22); }
+  50% { box-shadow: 0 0 0 2.5px #07080b, 0 0 0 9px rgb(255 255 255 / .06); }
+}
+.call-stage {
+  position: relative; flex: none;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+  padding: 24px 24px 18px;
+  background: radial-gradient(ellipse 68% 90% at 50% 0%, #11131a 0%, #07080b 78%);
+  border-bottom: 1px solid var(--border);
+}
+.call-stage-pill {
+  position: absolute; top: 10px; right: 14px;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 3px 9px; border-radius: 999px;
+  background: rgb(255 255 255 / .05); border: 1px solid var(--border);
+  font-size: 11px; font-weight: 550; color: var(--text-2); font-variant-numeric: tabular-nums;
+}
+.call-stage-pill.live { color: var(--green); border-color: color-mix(in srgb, var(--green) 28%, transparent); }
+.call-stage-peers { display: flex; align-items: flex-start; justify-content: center; gap: 22px; flex-wrap: wrap; }
 .call-peer {
-  display: flex; flex-direction: column; align-items: center; gap: 5px;
-  padding: 4px 6px; border-radius: 10px; transition: background var(--t);
+  display: flex; flex-direction: column; align-items: center; gap: 7px;
+  padding: 4px 6px; border-radius: 12px; transition: background var(--t), opacity var(--t);
 }
-.call-peer:hover { background: var(--hover); }
+.call-peer:hover { background: rgb(255 255 255 / .05); }
+.call-peer.ringing { opacity: .72; }
 .call-peer-av {
-  position: relative; width: 46px; height: 46px;
+  position: relative; width: 76px; height: 76px;
   display: grid; place-items: center; border-radius: 50%;
-  font-size: 17px; font-weight: 700; color: #fff;
-  transition: box-shadow 120ms;
+  font-size: 27px; font-weight: 700; color: #fff;
+  box-shadow: 0 0 0 2px rgb(255 255 255 / .12);
+  transition: box-shadow 130ms, transform 120ms;
 }
-.call-peer.speaking .call-peer-av { box-shadow: 0 0 0 2.5px var(--surface), 0 0 0 5px var(--green); }
+.call-peer.ringing .call-peer-av { animation: callPulse 1.6s ease-in-out infinite; }
+.call-peer.speaking .call-peer-av { box-shadow: 0 0 0 3px #07080b, 0 0 0 6px var(--green); }
 .call-peer-badge {
-  position: absolute; right: -2px; bottom: -2px;
-  width: 18px; height: 18px; border-radius: 50%;
+  position: absolute; right: -1px; bottom: -1px;
+  width: 24px; height: 24px; border-radius: 50%;
   display: grid; place-items: center;
-  background: var(--bg); border: 1.5px solid var(--border-2); color: var(--danger-text);
+  background: #14151a; border: 2px solid #07080b; color: var(--danger-text);
 }
-.call-peer-badge svg { width: 10px; height: 10px; }
-.call-peer-name { font-size: 11.5px; color: var(--text-2); max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.call-peer.speaking .call-peer-name { color: var(--text); font-weight: 550; }
-.call-strip-actions { display: flex; align-items: center; gap: 8px; }
-.call-strip-meta { font-size: 12px; color: var(--green); font-weight: 550; display: flex; align-items: center; gap: 6px; }
+.call-peer-badge svg { width: 12px; height: 12px; }
+.call-peer-name { font-size: 12px; font-weight: 550; color: var(--text-2); max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.call-peer.speaking .call-peer-name { color: var(--text); }
+.call-peer-sub { font-size: 11px; color: var(--text-3); margin-top: -5px; }
 
-/* Incoming Call Ringing Card (global bottom-right, never covers header/call strip) */
+/* Discord-style centered Call Control Dock */
+.call-dock { display: flex; align-items: center; justify-content: center; gap: 10px; }
+.call-pill {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 4px; border-radius: 14px;
+  background: #17181f; border: 1px solid var(--border-2);
+  box-shadow: 0 8px 24px rgb(0 0 0 / .45);
+}
+.call-ctl-grp { display: inline-flex; align-items: center; border-radius: 10px; overflow: hidden; }
+.call-ctl {
+  width: 40px; height: 38px; display: grid; place-items: center;
+  color: var(--text); border-radius: 10px;
+  transition: background var(--t), color var(--t);
+}
+.call-ctl:hover { background: rgb(255 255 255 / .09); }
+.call-ctl.off { background: color-mix(in srgb, var(--red) 20%, transparent); color: var(--danger-text); }
+.call-ctl svg { width: 18px; height: 18px; }
+.call-ctl-chev {
+  width: 22px; height: 38px; display: grid; place-items: center;
+  color: var(--text-3); border-radius: 8px;
+  transition: background var(--t), color var(--t);
+}
+.call-ctl-chev:hover { background: rgb(255 255 255 / .08); color: var(--text); }
+.call-ctl-chev svg { width: 13px; height: 13px; }
+.call-pill-sep { width: 1px; height: 22px; background: var(--border-2); margin: 0 2px; }
+.call-hangup {
+  width: 56px; height: 46px; display: grid; place-items: center;
+  border-radius: 14px; background: #da373c; color: #fff;
+  box-shadow: 0 8px 24px rgb(0 0 0 / .45);
+  transition: background var(--t), transform 100ms;
+}
+.call-hangup:hover { background: #ef4449; }
+.call-hangup:active { transform: scale(.97); }
+.call-hangup svg { width: 20px; height: 20px; }
+.call-join-big {
+  height: 44px; padding: 0 22px; border-radius: 14px; font-size: 13.5px; font-weight: 600;
+  box-shadow: 0 8px 24px rgb(0 0 0 / .45);
+}
+
+/* Inline call-started system event in chat */
+.chat-sys {
+  display: flex; align-items: center; gap: 9px;
+  padding: 6px 12px; margin: 6px 0;
+  font-size: 12.5px; color: var(--text-2);
+}
+.chat-sys svg { width: 15px; height: 15px; color: var(--green); }
+.chat-sys b { color: var(--text); font-weight: 600; }
+
+/* Incoming Call Ringing Card (Discord-style floating modal) */
 .call-ring {
-  position: fixed; bottom: 72px; right: 20px; z-index: 75;
-  width: 316px; padding: 14px 16px;
-  border-radius: 14px;
-  background: var(--pop);
+  position: fixed; bottom: 72px; right: 24px; z-index: 75;
+  width: 288px; padding: 20px 18px 18px;
+  border-radius: 18px;
+  background: #13141a;
   border: 1px solid color-mix(in srgb, var(--green) 42%, var(--border-2));
-  box-shadow: 0 22px 54px rgb(0 0 0 / .62), 0 0 0 1px rgb(70 214 143 / .12);
+  box-shadow: 0 24px 64px rgb(0 0 0 / .72);
+  display: flex; flex-direction: column; align-items: center; text-align: center;
   animation: rise 180ms var(--ease);
 }
-.call-ring-top { display: flex; align-items: center; gap: 12px; }
 .call-ring-av {
-  width: 42px; height: 42px; flex: none;
+  width: 66px; height: 66px; flex: none;
   display: grid; place-items: center; border-radius: 50%;
-  font-size: 16px; font-weight: 700; color: #fff;
-  box-shadow: 0 0 0 3px var(--pop), 0 0 0 5px color-mix(in srgb, var(--green) 60%, transparent);
+  font-size: 24px; font-weight: 700; color: #fff;
+  animation: ringHalo 1.8s ease-out infinite;
 }
-.call-ring-info { flex: 1; min-width: 0; }
-.call-ring-info b { display: block; font-size: 14px; font-weight: 650; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.call-ring-info span { display: block; font-size: 12px; color: var(--green); margin-top: 1px; }
-.call-ring-btns { display: flex; gap: 8px; margin-top: 13px; }
-.call-ring-btns .btn { flex: 1; height: 34px; }
+.call-ring-title { margin-top: 12px; font-size: 16px; font-weight: 700; color: var(--text); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.call-ring-sub { margin-top: 2px; font-size: 12.5px; color: var(--green); font-weight: 500; }
+.call-ring-btns { display: flex; align-items: center; justify-content: center; gap: 22px; margin-top: 18px; }
+.call-ring-act { display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-2); }
+.call-ring-circle {
+  width: 50px; height: 50px; border-radius: 50%;
+  display: grid; place-items: center; color: #fff;
+  transition: transform 110ms, filter 110ms;
+}
+.call-ring-circle:hover { transform: scale(1.06); filter: brightness(1.08); }
+.call-ring-circle:active { transform: scale(.96); }
+.call-ring-circle svg { width: 21px; height: 21px; }
+.call-ring-circle.decline { background: #da373c; }
+.call-ring-circle.accept { background: #1e8249; }
+@media (prefers-reduced-motion: reduce) {
+  .call-peer.ringing .call-peer-av, .call-ring-av { animation: none !important; }
+}
 
 /* Per-user Voice Volume Popover */
 .vol-pop {

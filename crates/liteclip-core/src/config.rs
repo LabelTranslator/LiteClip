@@ -150,6 +150,8 @@ pub struct Config {
     pub auth_token: String,
     pub username: String,
     pub voice_noise_suppression: bool,
+    pub voice_auto_gain: bool,
+    pub voice_input_gain: f32,
     pub voice_vad_threshold_db: f32,
     pub voice_push_to_talk: bool,
     pub voice_ptt_key: String,
@@ -192,7 +194,9 @@ impl Default for Config {
             auth_token: String::new(),
             username: String::new(),
             voice_noise_suppression: true,
-            voice_vad_threshold_db: -42.0,
+            voice_auto_gain: true,
+            voice_input_gain: 1.0,
+            voice_vad_threshold_db: -50.0,
             voice_push_to_talk: false,
             voice_ptt_key: "V".to_string(),
             voice_input_device: String::new(),
@@ -403,6 +407,12 @@ impl Config {
                 "authtoken" => cfg.auth_token = v.to_string(),
                 "username" => cfg.username = v.to_string(),
                 "voicenoisesuppression" => cfg.voice_noise_suppression = parse_bool(),
+                "voiceautogain" => cfg.voice_auto_gain = parse_bool(),
+                "voiceinputgain" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        cfg.voice_input_gain = f.clamp(0.0, 2.5);
+                    }
+                }
                 "voicevadthresholddb" => {
                     if let Ok(f) = v.parse::<f32>() {
                         cfg.voice_vad_threshold_db = f.clamp(-90.0, 0.0);
@@ -503,6 +513,8 @@ impl Config {
             "voiceNoiseSuppression={}\n",
             self.voice_noise_suppression
         ));
+        s.push_str(&format!("voiceAutoGain={}\n", self.voice_auto_gain));
+        s.push_str(&format!("voiceInputGain={}\n", self.voice_input_gain));
         s.push_str(&format!(
             "voiceVadThresholdDb={}\n",
             self.voice_vad_threshold_db

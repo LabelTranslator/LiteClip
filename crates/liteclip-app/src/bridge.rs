@@ -486,6 +486,7 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         }
 
         "authLogout" => {
+            b.clear_incoming_call();
             b.voice.leave_room();
             *b.active_voice_label.lock() = None;
             *b.active_voice_squad_id.lock() = None;
@@ -1044,9 +1045,19 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         }
 
         "declineCall" => {
+            b.clear_incoming_call();
             let channel_id = req_str(a, "channelId")?.to_string();
             if let Some(ws) = b.ws_handle.lock().clone() {
                 let _ = ws.send_event(ClientEvent::DeclineCall { channel_id });
+            }
+            Ok(Value::Null)
+        }
+
+        "setPresenceStatus" => {
+            let status = a.get("status").and_then(|v| v.as_str()).unwrap_or("online");
+            b.dnd.store(status == "dnd", Ordering::Relaxed);
+            if status == "dnd" {
+                b.tones.stop_ring();
             }
             Ok(Value::Null)
         }
@@ -1095,6 +1106,7 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         })),
 
         "joinVoice" => {
+            b.clear_incoming_call();
             let channel_id = req_str(a, "channelId")?.to_string();
             let label = a
                 .get("label")
@@ -1124,15 +1136,48 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         }
 
         "leaveVoice" => {
+            b.tones.stop_ring();
+            let was_connected = b.voice.status().connected;
             if let Some(ws) = b.ws_handle.lock().clone() {
                 let _ = ws.send_event(ClientEvent::LeaveVoice);
             }
             b.voice.leave_room();
             *b.active_voice_label.lock() = None;
             *b.active_voice_squad_id.lock() = None;
+            if was_connected {
+                b.tones.play_leave(b.output_device_opt());
+            }
             let vs = b.voice_status_json();
             b.send_event("voiceState", vs.clone());
             Ok(vs)
+        }
+
+        "setVoiceQuick" => {
+            let mut cfg = b.cfg.lock().clone();
+            if let Some(v) = a.get("inputDevice").and_then(|v| v.as_str()) {
+                cfg.voice_input_device = v.trim().to_string();
+            }
+            if let Some(v) = a.get("outputDevice").and_then(|v| v.as_str()) {
+                cfg.voice_output_device = v.trim().to_string();
+            }
+            if let Some(v) = a.get("autoGain").and_then(|v| v.as_bool()) {
+                cfg.voice_auto_gain = v;
+            }
+            if let Some(v) = a.get("noiseSuppression").and_then(|v| v.as_bool()) {
+                cfg.voice_noise_suppression = v;
+            }
+            if let Some(v) = a.get("inputGain").and_then(|v| v.as_f64()) {
+                cfg.voice_input_gain = (v as f32).clamp(0.0, 2.5);
+            }
+            if let Some(v) = a.get("outputVolume").and_then(|v| v.as_f64()) {
+                cfg.voice_output_volume = (v as f32).clamp(0.0, 2.0);
+            }
+            let _ = cfg.save();
+            *b.cfg.lock() = cfg.clone();
+            apply_voice_config(&b.voice, &cfg);
+            let st = b.state_json();
+            b.send_event("state", st.clone());
+            Ok(st)
         }
 
         "setVoiceMute" => {
@@ -1308,6 +1353,12 @@ fn apply_settings(b: &Arc<AppBackend>, s: &Value) -> Result<Value> {
     }
     if let Some(v) = s.get("voiceNoiseSuppression").and_then(|v| v.as_bool()) {
         next.voice_noise_suppression = v;
+    }
+    if let Some(v) = s.get("voiceAutoGain").and_then(|v| v.as_bool()) {
+        next.voice_auto_gain = v;
+    }
+    if let Some(v) = s.get("voiceInputGain").and_then(|v| v.as_f64()) {
+        next.voice_input_gain = (v as f32).clamp(0.0, 2.5);
     }
     if let Some(v) = s.get("voiceVadThresholdDb").and_then(|v| v.as_f64()) {
         next.voice_vad_threshold_db = (v as f32).clamp(-70.0, -10.0);

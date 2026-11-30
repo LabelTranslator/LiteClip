@@ -60,8 +60,9 @@
 
     // Voice & calling
     voice: { connected: false, channelId: null, channelLabel: null, muted: false, deafened: false, speaking: false, pingMs: 0, peers: [], rooms: [] },
-    peerVolumes: new Map(), // userId -> { volume: 0..2, muted: bool }
+    peerVolumes: new Map(), // userId -> { volume: 0..3, muted: bool }
     incomingCall: null, // { channel_id, channel_name, is_group, caller }
+    callStartedAt: new Map(), // channelId -> { by, ts }
     ringTimer: 0,
     ringStopTimer: 0,
 
@@ -158,6 +159,7 @@
   function setStatus(st) {
     SO.status = st;
     store.set('status', st);
+    call('setPresenceStatus', { status: st }).catch(() => {});
     renderSidebarSocial();
   }
 
@@ -222,10 +224,19 @@
     if (!callInfo || (SO.voice.connected && SO.voice.channelId === callInfo.channel_id)) return;
     stopRinging();
     SO.incomingCall = callInfo;
+    if (callInfo.channel_id && !SO.callStartedAt.has(callInfo.channel_id)) {
+      SO.callStartedAt.set(callInfo.channel_id, {
+        by: callInfo.caller?.display_name || callInfo.caller?.username || 'Someone',
+        ts: Date.now(),
+      });
+    }
     renderIncomingCall();
-    playRingTone();
-    SO.ringTimer = setInterval(playRingTone, 3200);
-    SO.ringStopTimer = setTimeout(stopRinging, 26000);
+    // Native app plays ringtone via Rust CallTonePlayer (works even from tray); browser preview uses WebAudio.
+    if (!isNative) {
+      playRingTone();
+      SO.ringTimer = setInterval(playRingTone, 3200);
+    }
+    SO.ringStopTimer = setTimeout(stopRinging, 28000);
   }
 
   function stopRinging() {
@@ -244,18 +255,20 @@
     if (!c) return;
     const caller = c.caller || {};
     const title = c.is_group ? (c.channel_name || 'Group Call') : (caller.display_name || caller.username || 'Incoming Call');
-    const sub = c.is_group ? `${caller.display_name || caller.username} started a group call` : 'Incoming voice call…';
+    const sub = c.is_group ? `${caller.display_name || caller.username} started a group call` : 'Incoming Call…';
     box.innerHTML = `
-      <div class="call-ring-top">
-        <span class="call-ring-av" style="background:${avatarColor(caller.avatar_color)}">${esc(initial(title))}</span>
-        <div class="call-ring-info">
-          <b>${esc(title)}</b>
-          <span>${esc(sub)}</span>
-        </div>
-      </div>
+      <span class="call-ring-av" style="background:${avatarColor(caller.avatar_color)}">${esc(initial(title))}</span>
+      <div class="call-ring-title">${esc(title)}</div>
+      <div class="call-ring-sub">${esc(sub)}</div>
       <div class="call-ring-btns">
-        <button class="btn btn-danger" id="ringDecline">${icon('phoneOff')}Decline</button>
-        <button class="btn btn-success" id="ringAnswer">${icon('phone')}Answer</button>
+        <div class="call-ring-act">
+          <button class="call-ring-circle decline" id="ringDecline" title="Decline call" aria-label="Decline call">${icon('phoneOff')}</button>
+          <span>Decline</span>
+        </div>
+        <div class="call-ring-act">
+          <button class="call-ring-circle accept" id="ringAnswer" title="Join call" aria-label="Join call">${icon('phone')}</button>
+          <span>Join Call</span>
+        </div>
       </div>
     `;
     $('#ringDecline', box).addEventListener('click', () => {
@@ -287,7 +300,7 @@
   }
 
   /* ============================================================
-     Per-User Voice Volume Popover (0–200% + Local Mute)
+     Per-User Voice Volume Popover (0–300% + Local Mute)
      ============================================================ */
   let activeVolPop = null;
   function closeVolPop() {
@@ -295,6 +308,9 @@
   }
   document.addEventListener('pointerdown', e => {
     if (activeVolPop && !e.target.closest('.vol-pop')) closeVolPop();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && activeVolPop) { e.stopPropagation(); closeVolPop(); }
   });
 
   function openPeerVolumePopover(peer, anchorRect) {
@@ -310,7 +326,7 @@
         <b>${esc(peer.display_name || peer.username)}</b>
         <span class="vol-pop-val">${saved.muted ? 'Muted' : `${Math.round(saved.volume * 100)}%`}</span>
       </div>
-      <input type="range" min="0" max="2" step="0.05" value="${saved.muted ? 0 : saved.volume}" aria-label="User volume">
+      <input type="range" min="0" max="3" step="0.05" value="${saved.muted ? 0 : saved.volume}" aria-label="User volume">
       <div class="vol-pop-foot">
         <button class="btn${saved.muted ? ' btn-danger' : ''}" data-act="mute">${icon(saved.muted ? 'vol' : 'mute')}${saved.muted ? 'Unmute' : 'Mute for me'}</button>
         <button class="btn btn-ghost" data-act="reset">100%</button>
@@ -329,7 +345,7 @@
     const syncSlider = (vol, muted) => {
       SO.peerVolumes.set(peer.user_id, { volume: vol, muted });
       slider.value = muted ? 0 : vol;
-      slider.style.setProperty('--p', `${clamp((muted ? 0 : vol) / 2, 0, 1) * 100}%`);
+      slider.style.setProperty('--p', `${clamp((muted ? 0 : vol) / 3, 0, 1) * 100}%`);
       valEl.textContent = muted ? 'Muted' : `${Math.round(vol * 100)}%`;
       muteBtn.className = `btn${muted ? ' btn-danger' : ''}`;
       muteBtn.innerHTML = `${icon(muted ? 'vol' : 'mute')}${muted ? 'Unmute' : 'Mute for me'}`;
@@ -337,7 +353,7 @@
     syncSlider(saved.volume, saved.muted);
 
     slider.addEventListener('input', () => {
-      const v = clamp(+slider.value, 0, 2);
+      const v = clamp(+slider.value, 0, 3);
       const m = v <= 0.001;
       syncSlider(m ? (saved.volume || 1) : v, m);
       call('setPeerVolume', { userId: peer.user_id, volume: v }).catch(() => {});
@@ -1304,33 +1320,61 @@
     const callParts = isDm ? voiceParticipantsFor(chId) : [];
     const inThisCall = isDm && SO.voice.connected && SO.voice.channelId === chId;
 
-    // Live DM / Group Call Strip right below topbar!
-    const callStripHtml = isDm && callParts.length > 0 ? `
-      <div class="call-strip" id="callStrip">
-        <div class="call-strip-left">
-          <div class="call-peers">
-            ${callParts.map(p => `
-              <button class="call-peer${p.speaking ? ' speaking' : ''}" data-call-peer="${esc(p.user_id)}" title="${p.user_id === SO.user?.id ? 'You' : 'Click to adjust volume or mute'}">
-                <span class="call-peer-av" style="background:${avatarColor(p.avatar_color)}">
-                  ${esc(initial(p.display_name || p.username))}
-                  ${p.deafened ? `<span class="call-peer-badge">${icon('headphones')}</span>` : p.muted ? `<span class="call-peer-badge">${icon('mute')}</span>` : ''}
-                </span>
-                <span class="call-peer-name">${esc(p.display_name || p.username)}</span>
-              </button>
-            `).join('')}
-          </div>
+    // Discord-style Full Black Centered Call Stage right under topbar (with LiteClip touch!)
+    const joinedIds = new Set(callParts.map(p => p.user_id));
+    const ringingPeers = (isDm && inThisCall)
+      ? (isGroup ? (dm.members || []) : (dm?.peer ? [dm.peer] : [])).filter(u => u && u.id !== SO.user?.id && !joinedIds.has(u.id))
+      : [];
+    const callStagePeers = [
+      ...ringingPeers.map(u => ({
+        user_id: u.id, username: u.username, display_name: u.display_name, avatar_color: u.avatar_color,
+        ringing: true, speaking: false, muted: false, deafened: false,
+      })),
+      ...callParts.map(p => ({ ...p, ringing: false })),
+    ];
+    const callStageHtml = isDm && callParts.length > 0 ? `
+      <div class="call-stage" id="callStage">
+        <span class="call-stage-pill${ringingPeers.length && callParts.length === 1 ? '' : ' live'}">
+          <span class="dm-dot on"></span>
+          ${ringingPeers.length && callParts.length === 1 ? 'Ringing…' : (SO.voice.pingMs > 0 ? `Voice · ${SO.voice.pingMs} ms` : 'Voice Connected')}
+        </span>
+        <div class="call-stage-peers">
+          ${callStagePeers.map(p => `
+            <button class="call-peer${p.speaking ? ' speaking' : ''}${p.ringing ? ' ringing' : ''}" data-call-peer="${esc(p.user_id)}" title="${p.user_id === SO.user?.id ? 'You' : p.ringing ? 'Ringing…' : 'Click to adjust volume (0–300%) or mute'}">
+              <span class="call-peer-av" style="background:${avatarColor(p.avatar_color)}">
+                ${esc(initial(p.display_name || p.username))}
+                ${p.deafened ? `<span class="call-peer-badge">${icon('headphones')}</span>` : p.muted ? `<span class="call-peer-badge">${icon('mute')}</span>` : ''}
+              </span>
+              <span class="call-peer-name">${esc(p.display_name || p.username)}</span>
+              ${p.ringing ? '<span class="call-peer-sub">Ringing…</span>' : ''}
+            </button>
+          `).join('')}
         </div>
-        <div class="call-strip-actions">
+        <div class="call-dock">
           ${inThisCall ? `
-            <span class="call-strip-meta"><span class="dm-dot on"></span>${SO.voice.pingMs > 0 ? `${SO.voice.pingMs} ms` : 'Connected'}</span>
-            <button class="icon-btn${SO.voice.muted ? ' btn-danger' : ''}" id="csMute" title="${SO.voice.muted ? 'Unmute' : 'Mute'}">${icon(SO.voice.muted ? 'mute' : 'mic')}</button>
-            <button class="icon-btn${SO.voice.deafened ? ' btn-danger' : ''}" id="csDeafen" title="${SO.voice.deafened ? 'Undeafen' : 'Deafen'}">${icon('headphones')}</button>
-            <button class="btn btn-danger" id="csLeave">${icon('phoneOff')}Leave Call</button>
+            <div class="call-pill">
+              <div class="call-ctl-grp">
+                <button class="call-ctl${SO.voice.muted ? ' off' : ''}" id="csMute" title="${SO.voice.muted ? 'Unmute microphone' : 'Mute microphone'}" aria-label="Mute microphone">${icon(SO.voice.muted ? 'mute' : 'mic')}</button>
+                <button class="call-ctl-chev" id="csMicMenu" title="Microphone &amp; Auto-Gain options" aria-label="Microphone options" aria-haspopup="menu">${icon('chevron')}</button>
+              </div>
+              <span class="call-pill-sep"></span>
+              <div class="call-ctl-grp">
+                <button class="call-ctl${SO.voice.deafened ? ' off' : ''}" id="csDeafen" title="${SO.voice.deafened ? 'Undeafen audio' : 'Deafen audio'}" aria-label="Deafen audio">${icon('headphones')}</button>
+                <button class="call-ctl-chev" id="csOutMenu" title="Output device &amp; volume" aria-label="Output device options" aria-haspopup="menu">${icon('chevron')}</button>
+              </div>
+            </div>
+            <button class="call-hangup" id="csLeave" title="Disconnect call" aria-label="Disconnect call">${icon('phoneOff')}</button>
           ` : `
-            <span class="call-strip-meta"><span class="dm-dot on"></span>Call active</span>
-            <button class="btn btn-success" id="csJoin">${icon('phone')}Join Call</button>
+            <button class="btn btn-success call-join-big" id="csJoin">${icon('phone')}Join Call</button>
           `}
         </div>
+      </div>` : '';
+
+    const callSys = isDm ? SO.callStartedAt.get(chId) : null;
+    const callSysHtml = callSys ? `
+      <div class="chat-sys">
+        ${icon('phone')}
+        <span><b>${esc(callSys.by)}</b> started a call · ${esc(new Date(callSys.ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}</span>
       </div>` : '';
 
     // Members sidebar (for Servers AND Group Chats)
@@ -1391,16 +1435,16 @@
           <button class="btn btn-ghost${SO.showMembers ? ' open' : ''}" id="chatMembersBtn">${icon('users')}${rosterUsers.length}</button>
         ` : ''}
       </header>
-      ${callStripHtml}
+      ${callStageHtml}
       <div class="sq-stage-body">
         <div class="chat-wrap">
           <div class="chat-feed" id="chatFeed">
-            ${msgs.length ? msgs.map((m, i) => buildMessageHtml(m, msgs[i - 1])).join('')
-              : `<div class="empty">
+            ${msgs.length ? msgs.map((m, i) => buildMessageHtml(m, msgs[i - 1])).join('') + callSysHtml
+              : (callSysHtml || `<div class="empty">
                   <div class="empty-mark">${icon(isGroup ? 'users' : isDm ? 'chat' : 'hash')}</div>
                   <h2>Start of ${isDm ? esc(title) : '#' + esc(title)}</h2>
                   <p>Send a message, paste an image with Ctrl+V, or share a clip.</p>
-                </div>`}
+                </div>`)}
           </div>
           ${typingText ? `<div class="chat-typing" id="chatTyping">${esc(typingText)}</div>` : '<div class="chat-typing" id="chatTyping" hidden></div>'}
           ${ctxBarHtml}
@@ -1424,11 +1468,14 @@
     const feed = $('#chatFeed', stage);
     if (scrollBottom && feed) feed.scrollTop = feed.scrollHeight;
 
-    // Topbar & Call Strip handlers
+    // Topbar & Call Stage handlers
     const toggleCall = () => {
       if (inThisCall) {
         call('leaveVoice').then(applyVoiceState).catch(e => toast(e.message, 'error'));
       } else {
+        if (!callParts.length && SO.user) {
+          SO.callStartedAt.set(chId, { by: SO.user.display_name || SO.user.username, ts: Date.now() });
+        }
         call('joinVoice', { channelId: chId, label: isGroup ? title : `DM · ${title}` })
           .then(applyVoiceState)
           .catch(e => toast(e.message, 'error'));
@@ -1439,6 +1486,39 @@
     $('#csLeave', stage)?.addEventListener('click', toggleCall);
     $('#csMute', stage)?.addEventListener('click', () => call('setVoiceMute', { muted: !SO.voice.muted }).then(applyVoiceState).catch(e => toast(e.message, 'error')));
     $('#csDeafen', stage)?.addEventListener('click', () => call('setVoiceDeafen', { deafened: !SO.voice.deafened }).then(applyVoiceState).catch(e => toast(e.message, 'error')));
+    $('#csMicMenu', stage)?.addEventListener('click', async e => {
+      const anchor = e.currentTarget;
+      await loadAudioDevices();
+      const s = S.state?.settings || {};
+      const agc = s.voiceAutoGain !== false;
+      const ns = s.voiceNoiseSuppression !== false;
+      const curIn = s.voiceInputDevice || '';
+      openMenu([
+        { label: 'Auto Gain Control (Discord loudness)', checked: agc, run: () => call('setVoiceQuick', { autoGain: !agc }).catch(err => toast(err.message, 'error')) },
+        { label: 'AI Noise Suppression (RNNoise)', checked: ns, run: () => call('setVoiceQuick', { noiseSuppression: !ns }).catch(err => toast(err.message, 'error')) },
+        '-',
+        { label: 'System default microphone', checked: !curIn, run: () => call('setVoiceQuick', { inputDevice: '' }).catch(err => toast(err.message, 'error')) },
+        ...SO.audioDevices.inputs.map(name => ({
+          label: name, checked: curIn === name, run: () => call('setVoiceQuick', { inputDevice: name }).catch(err => toast(err.message, 'error')),
+        })),
+        '-',
+        { label: 'Voice Settings…', icon: 'sliders', run: () => navigateTo('settings') },
+      ], { anchor });
+    });
+    $('#csOutMenu', stage)?.addEventListener('click', async e => {
+      const anchor = e.currentTarget;
+      await loadAudioDevices();
+      const s = S.state?.settings || {};
+      const curOut = s.voiceOutputDevice || '';
+      openMenu([
+        { label: 'System default output', checked: !curOut, run: () => call('setVoiceQuick', { outputDevice: '' }).catch(err => toast(err.message, 'error')) },
+        ...SO.audioDevices.outputs.map(name => ({
+          label: name, checked: curOut === name, run: () => call('setVoiceQuick', { outputDevice: name }).catch(err => toast(err.message, 'error')),
+        })),
+        '-',
+        { label: 'Voice Settings…', icon: 'sliders', run: () => navigateTo('settings') },
+      ], { anchor });
+    });
     $('#grpAddBtn', stage)?.addEventListener('click', () => openAddGroupMemberModal(dm));
     $('#grpRenameBtn', stage)?.addEventListener('click', () => openRenameGroupModal(dm));
     $('#chatMembersBtn', stage)?.addEventListener('click', () => { SO.showMembers = !SO.showMembers; renderChatStage(stage, false, isDm); });
@@ -1845,6 +1925,7 @@
       renderAllSocial();
       loadChannelMessages(dm.channel_id);
       if (startCall) {
+        if (SO.user) SO.callStartedAt.set(dm.channel_id, { by: SO.user.display_name || SO.user.username, ts: Date.now() });
         const vs = await call('joinVoice', { channelId: dm.channel_id, label: `DM · ${dmTitle(dm)}` });
         applyVoiceState(vs);
       }
@@ -2407,6 +2488,7 @@
   dropdown(E.voiceOutputBtn, outputDevOpts, () => SET.draft?.voiceOutputDevice ?? '', v => { SET.draft.voiceOutputDevice = v; renderSettings(); });
 
   E.voicePttKey.addEventListener('input', () => { if (SET.draft) { SET.draft.voicePttKey = E.voicePttKey.value.trim() || 'V'; renderSettings(); } });
+  E.voiceInGain?.addEventListener('input', () => { if (SET.draft) { SET.draft.voiceInputGain = clamp(+E.voiceInGain.value, 0, 2); renderSettings(); } });
   E.voiceOutVol.addEventListener('input', () => { if (SET.draft) { SET.draft.voiceOutputVolume = clamp(+E.voiceOutVol.value, 0, 2); renderSettings(); } });
   E.setServerUrl.addEventListener('input', () => { if (SET.draft) { SET.draft.serverUrl = E.setServerUrl.value.trim(); renderSettings(); } });
   E.setAccountBtn.addEventListener('click', () => { if (SO.user) signOut(); else navigateTo('squads'); });
@@ -2421,6 +2503,12 @@
     setDropLabel(E.voiceOutputBtn, outputDevOpts(), d.voiceOutputDevice ?? '', d.voiceOutputDevice || 'System default');
     E.pttKeyRow.hidden = !d.voicePushToTalk;
     if (document.activeElement !== E.voicePttKey) E.voicePttKey.value = d.voicePttKey || 'V';
+    if (E.voiceInGain) {
+      const ig = clamp(+(d.voiceInputGain ?? 1), 0, 2);
+      if (document.activeElement !== E.voiceInGain) E.voiceInGain.value = ig;
+      E.voiceInGain.style.setProperty('--p', `${clamp(ig / 2, 0, 1) * 100}%`);
+      E.voiceInGainText.textContent = `${Math.round(ig * 100)}%`;
+    }
     const vv = clamp(+(d.voiceOutputVolume ?? 1), 0, 2);
     if (document.activeElement !== E.voiceOutVol) E.voiceOutVol.value = vv;
     E.voiceOutVol.style.setProperty('--p', `${clamp(vv / 2, 0, 1) * 100}%`);
@@ -2489,8 +2577,12 @@
       if (SO.user && (!SO.initialDataLoaded || prevId !== SO.user.id)) loadSocialData();
     }
     if (st.voice) SO.voice = st.voice;
+    if (st.incomingCall && (!SO.incomingCall || SO.incomingCall.channel_id !== st.incomingCall.channel_id)) {
+      startRinging(st.incomingCall);
+    }
     renderSidebarSocial();
   };
+  call('setPresenceStatus', { status: SO.status }).catch(() => {});
 
   window.__socialOnView = view => {
     if (view === 'squads' && !SO.user) refreshServerHealth();
@@ -2764,6 +2856,14 @@
       },
       sendTyping: () => null,
       declineCall: () => null,
+      setPresenceStatus: () => null,
+      setVoiceQuick: (args, _, ctx) => {
+        if (args.autoGain !== undefined) ctx.state.settings.voiceAutoGain = args.autoGain;
+        if (args.noiseSuppression !== undefined) ctx.state.settings.voiceNoiseSuppression = args.noiseSuppression;
+        if (args.inputDevice !== undefined) ctx.state.settings.voiceInputDevice = args.inputDevice;
+        if (args.outputDevice !== undefined) ctx.state.settings.voiceOutputDevice = args.outputDevice;
+        return ctx.state;
+      },
       listDms: () => mockDms,
       createDm: ({ username }) => mockDms.find(d => !d.is_group && d.peer.username === username) || { channel_id: 'dm-' + username, peer: mockFendo, is_group: false, members: [mockUser, mockFendo] },
       createGroupDm: ({ name, usernames }) => {
@@ -2803,11 +2903,22 @@
           SO.space = 'home';
           SO.homeSection = 'friends';
           show('squads');
+        } else if (location.hash.includes('dmcall')) {
+          SO.space = 'home';
+          SO.homeSection = 'dm';
+          SO.activeDm = mockDms[1];
+          SO.activeChannelId = mockDms[1].channel_id;
+          SO.voice = { ...voiceState, connected: true, channelId: 'dm-1', channelLabel: 'DM · Fendo', pingMs: 19 };
+          SO.callStartedAt.set('dm-1', { by: 'Filip', ts: Date.now() - 12000 });
+          show('squads');
+          await loadChannelMessages('dm-1');
+          renderSquadsView();
         } else if (location.hash.includes('groupcall')) {
           SO.space = 'home';
           SO.homeSection = 'dm';
           SO.activeDm = mockDms[0];
           SO.activeChannelId = mockDms[0].channel_id;
+          SO.callStartedAt.set('grp-1', { by: 'Fendo', ts: Date.now() - 420000 });
           show('squads');
           await loadChannelMessages('grp-1');
           SO.typing.set('grp-1', new Map([[mockFendo.id, { name: 'Fendo', until: Date.now() + 60000 }]]));

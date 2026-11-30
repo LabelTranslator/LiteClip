@@ -13,11 +13,11 @@ pub const OPUS_FRAME_SAMPLES: usize = 960;
 /// RNNoise 10ms mono frame length at 48 kHz.
 pub const RNNOISE_FRAME_SAMPLES: usize = 480;
 
-/// Default VoIP Opus bitrate (40 kbps mono = crisp voice at ~100 bytes/packet).
-pub const DEFAULT_OPUS_BITRATE: i32 = 40_000;
+/// Default VoIP Opus bitrate (48 kbps mono = crisp Discord-grade speech at ~120 bytes/packet).
+pub const DEFAULT_OPUS_BITRATE: i32 = 48_000;
 
-/// Default VAD hangover in 20ms frames (15 frames = 300ms so word endings never clip).
-pub const DEFAULT_VAD_HANGOVER_FRAMES: u32 = 15;
+/// Default VAD hangover in 20ms frames (18 frames = 360ms so word endings never clip).
+pub const DEFAULT_VAD_HANGOVER_FRAMES: u32 = 18;
 
 const _: () = assert!(RNNOISE_FRAME_SAMPLES == DenoiseState::FRAME_SIZE);
 const _: () = assert!(OPUS_FRAME_SAMPLES == RNNOISE_FRAME_SAMPLES * 2);
@@ -41,6 +41,233 @@ pub fn compute_rms_and_db(samples: &[i16]) -> (f32, f32) {
         -120.0
     };
     (rms, db)
+}
+
+/// 1st-order 80 Hz high-pass filter removing DC offset and low-frequency desk/fan rumble.
+#[derive(Debug, Clone)]
+pub struct HighPassFilter {
+    coeff: f32,
+    prev_x: f32,
+    prev_y: f32,
+}
+
+impl Default for HighPassFilter {
+    fn default() -> Self {
+        Self::new(80.0, VOICE_SAMPLE_RATE as f32)
+    }
+}
+
+impl HighPassFilter {
+    pub fn new(cutoff_hz: f32, sample_rate: f32) -> Self {
+        let rc = (-2.0 * std::f32::consts::PI * cutoff_hz / sample_rate.max(1.0)).exp();
+        Self {
+            coeff: rc.clamp(0.8, 0.999),
+            prev_x: 0.0,
+            prev_y: 0.0,
+        }
+    }
+
+    pub fn process_in_place(&mut self, frame: &mut [i16]) {
+        for s in frame.iter_mut() {
+            let x = *s as f32;
+            let y = x - self.prev_x + self.coeff * self.prev_y;
+            self.prev_x = x;
+            self.prev_y = if y.is_finite() { y } else { 0.0 };
+            *s = self
+                .prev_y
+                .round()
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        }
+    }
+}
+
+/// Transparent soft-knee limiter mapping normalized audio into `[-1.0, 1.0]` without harsh clipping.
+#[inline]
+pub fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.85;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let headroom = 1.0 - KNEE;
+        x.signum() * (KNEE + headroom * ((ax - KNEE) / headroom).tanh())
+    }
+}
+
+/// Discord-style speech-aware Automatic Gain Control (AGC) with noise-floor gating,
+/// smooth per-sample gain interpolation, and transparent peak limiting.
+#[derive(Debug, Clone)]
+pub struct AutomaticGainControl {
+    target_rms: f32,
+    min_gain: f32,
+    max_gain: f32,
+    speech_gate_rms: f32,
+    gain: f32,
+    noise_floor_rms: f32,
+}
+
+impl AutomaticGainControl {
+    /// TX microphone AGC: boosts quiet mics up to +24 dB (`16x`) toward `-15.5 dBFS` speech loudness.
+    pub fn for_mic() -> Self {
+        Self {
+            target_rms: 0.168,      // ~ -15.5 dBFS (matches Discord WebRTC AGC2)
+            min_gain: 0.25,         // -12 dB attenuation for shouting
+            max_gain: 16.0,         // +24 dB boost for quiet gaming headsets/USB mics
+            speech_gate_rms: 0.0022, // ~ -53 dBFS floor
+            gain: 2.0,              // Start slightly boosted so first words are audible immediately
+            noise_floor_rms: 0.001,
+        }
+    }
+
+    /// RX per-speaker normalizer: gently brings quiet remote friends up by up to +12 dB (`4x`).
+    pub fn for_remote_speaker() -> Self {
+        Self {
+            target_rms: 0.14,       // ~ -17 dBFS
+            min_gain: 0.6,          // Never overly crush loud speakers
+            max_gain: 4.5,          // +13 dB boost for quiet friends
+            speech_gate_rms: 0.0035, // ~ -49 dBFS
+            gain: 1.35,
+            noise_floor_rms: 0.001,
+        }
+    }
+
+    pub fn current_gain(&self) -> f32 {
+        self.gain
+    }
+
+    /// Process one 20ms frame in-place, returning the applied gain.
+    pub fn process_in_place(&mut self, frame: &mut [i16]) -> f32 {
+        let (rms, _) = compute_rms_and_db(frame);
+        let peak = frame
+            .iter()
+            .map(|&s| (s as f32).abs() / 32768.0)
+            .fold(0.0f32, f32::max);
+
+        // Update noise floor estimate conservatively (tracks down quickly, up only on very quiet frames).
+        if rms < self.noise_floor_rms {
+            self.noise_floor_rms = self.noise_floor_rms * 0.85 + rms * 0.15;
+        } else if rms < self.speech_gate_rms * 2.0 {
+            self.noise_floor_rms = self.noise_floor_rms * 0.992 + rms * 0.008;
+        }
+
+        let prev_gain = self.gain;
+        let speech_threshold = (self.noise_floor_rms * 2.6).max(self.speech_gate_rms);
+
+        if rms >= speech_threshold {
+            // Compute ideal RMS gain, capped so instantaneous peaks never exceed ~0.92.
+            let desired_rms = (self.target_rms / rms.max(1e-5)).clamp(self.min_gain, self.max_gain);
+            let peak_cap = if peak > 1e-4 {
+                (0.92 / peak).clamp(self.min_gain, self.max_gain)
+            } else {
+                self.max_gain
+            };
+            let target = desired_rms.min(peak_cap);
+            let alpha = if target < self.gain { 0.35 } else { 0.16 };
+            self.gain += (target - self.gain) * alpha;
+        } else if peak * self.gain > 0.92 {
+            // Sudden transient above threshold -> clamp fast.
+            let target = (0.92 / peak.max(1e-4)).clamp(self.min_gain, self.max_gain);
+            self.gain += (target - self.gain) * 0.45;
+        }
+        self.gain = self.gain.clamp(self.min_gain, self.max_gain);
+
+        let n = frame.len().max(1) as f32;
+        for (i, s) in frame.iter_mut().enumerate() {
+            let g = prev_gain + (self.gain - prev_gain) * (i as f32 / n);
+            let scaled = soft_limit((*s as f32 / 32768.0) * g);
+            *s = (scaled * 32767.0)
+                .round()
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        }
+        self.gain
+    }
+}
+
+/// Active-channel mono downmixer: prevents -6 dB / -12 dB volume loss when a stereo or
+/// multi-channel USB/XLR interface carries a mono mic on only 1 channel (with silent dead channels).
+#[derive(Debug, Clone)]
+pub struct ActiveChannelDownmixer {
+    ch_energy: Vec<f32>,
+}
+
+impl ActiveChannelDownmixer {
+    pub fn new(channels: usize) -> Self {
+        Self {
+            ch_energy: vec![0.0; channels.max(1)],
+        }
+    }
+
+    pub fn downmix_f32(&mut self, interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
+        out.clear();
+        if channels <= 1 {
+            out.extend_from_slice(interleaved);
+            return;
+        }
+        if self.ch_energy.len() != channels {
+            self.ch_energy.resize(channels, 0.0);
+        }
+        let frames = interleaved.len() / channels;
+        if frames == 0 {
+            return;
+        }
+        out.reserve(frames);
+
+        // Update smoothed per-channel RMS energy.
+        let mut block_sq = vec![0.0f32; channels];
+        for frame in interleaved.chunks_exact(channels) {
+            for (c, &s) in frame.iter().enumerate() {
+                block_sq[c] += s * s;
+            }
+        }
+        let mut max_e = 0.0f32;
+        for c in 0..channels {
+            let rms = (block_sq[c] / frames as f32).sqrt();
+            self.ch_energy[c] = self.ch_energy[c] * 0.90 + rms * 0.10;
+            max_e = max_e.max(self.ch_energy[c]);
+        }
+
+        // Only average channels carrying at least 15% of the strongest channel's energy.
+        let mut active_mask = [false; 16];
+        let mut active_count = 0usize;
+        if max_e > 1e-4 {
+            let cutoff = max_e * 0.15;
+            for (c, &e) in self.ch_energy.iter().enumerate().take(16) {
+                if e >= cutoff {
+                    active_mask[c] = true;
+                    active_count += 1;
+                }
+            }
+        }
+        if active_count == 0 {
+            active_count = channels;
+            for m in active_mask.iter_mut().take(channels.min(16)) {
+                *m = true;
+            }
+        }
+        let inv = 1.0 / active_count as f32;
+        for frame in interleaved.chunks_exact(channels) {
+            let mut sum = 0.0f32;
+            for (c, &s) in frame.iter().enumerate() {
+                if c < 16 && active_mask[c] {
+                    sum += s;
+                }
+            }
+            out.push(sum * inv);
+        }
+    }
+}
+
+/// Apply manual linear gain with transparent soft limiting to a frame in-place.
+pub fn apply_gain_in_place(frame: &mut [i16], gain: f32) {
+    if (gain - 1.0).abs() < 0.005 {
+        return;
+    }
+    for s in frame.iter_mut() {
+        let scaled = soft_limit((*s as f32 / 32768.0) * gain);
+        *s = (scaled * 32767.0)
+            .round()
+            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    }
 }
 
 /// Real-time pure-Rust RNNoise suppressor (`nnnoiseless`) operating on 20ms (960-sample) 48 kHz frames.
@@ -150,9 +377,9 @@ impl VoiceActivityDetector {
             None => db >= self.threshold_db,
             Some(prob) => {
                 let above_rms = db >= self.threshold_db;
-                let speech_likely = prob >= 0.35;
-                let strong_speech = prob >= 0.70 && db >= (self.threshold_db - 6.0);
-                let loud_signal = db >= (self.threshold_db + 15.0);
+                let speech_likely = prob >= 0.25;
+                let strong_speech = prob >= 0.55 && db >= (self.threshold_db - 10.0);
+                let loud_signal = db >= (self.threshold_db + 12.0);
                 (above_rms && speech_likely) || strong_speech || loud_signal
             }
         };
@@ -841,5 +1068,64 @@ mod tests {
         }
         assert_eq!(jb_cap.len(), JitterBuffer::DEFAULT_MAX_QUEUE_FRAMES);
         assert_eq!(jb_cap.pop(), JitterPop::Packet(vec![8]));
+    }
+
+    #[test]
+    fn agc_boosts_quiet_mic_to_discord_loudness_without_clipping_or_pumping_silence() {
+        // Quiet mic at ~-34 dBFS (amplitude ~900 out of 32768)
+        let quiet = sine_wave(240.0, VOICE_SAMPLE_RATE, OPUS_FRAME_SAMPLES, 900.0);
+        let (_, in_db) = compute_rms_and_db(&quiet);
+        assert!(in_db < -30.0, "expected quiet input <-30 dBFS, got {in_db}");
+
+        let mut agc = AutomaticGainControl::for_mic();
+        let mut last_db = in_db;
+        let mut max_peak = 0i16;
+        for _ in 0..35 {
+            let mut f = quiet.clone();
+            agc.process_in_place(&mut f);
+            let (_, db) = compute_rms_and_db(&f);
+            last_db = db;
+            max_peak = max_peak.max(f.iter().map(|s| s.saturating_abs()).max().unwrap_or(0));
+        }
+        assert!(
+            last_db > -20.0 && last_db < -11.0,
+            "expected AGC to bring -34 dBFS speech into [-20, -11] dBFS, got {last_db:.1} dBFS"
+        );
+        assert!(max_peak < 32_700, "AGC must soft-limit peaks, got {max_peak}");
+
+        // Pure silence / -70 dBFS floor should NOT pump gain up!
+        let mut agc_quiet = AutomaticGainControl::for_mic();
+        let start_gain = agc_quiet.current_gain();
+        let noise = sine_wave(120.0, VOICE_SAMPLE_RATE, OPUS_FRAME_SAMPLES, 10.0);
+        for _ in 0..40 {
+            let mut f = noise.clone();
+            agc_quiet.process_in_place(&mut f);
+        }
+        assert!(
+            agc_quiet.current_gain() <= start_gain + 0.05,
+            "AGC must not pump background floor: start={start_gain}, end={}",
+            agc_quiet.current_gain()
+        );
+    }
+
+    #[test]
+    fn active_channel_downmixer_preserves_full_level_for_single_channel_stereo_interface() {
+        let mut dm = ActiveChannelDownmixer::new(2);
+        // Stereo buffer where Left = 0.5 (mono XLR mic) and Right = 0.0 (unplugged input 2)
+        let mut stereo = Vec::with_capacity(960 * 2);
+        for i in 0..960 {
+            let v = (i as f32 * 0.05).sin() * 0.5;
+            stereo.push(v);
+            stereo.push(0.0);
+        }
+        let mut mono = Vec::new();
+        for _ in 0..5 {
+            dm.downmix_f32(&stereo, 2, &mut mono);
+        }
+        let peak = mono.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert!(
+            peak > 0.45,
+            "single-channel stereo mic must preserve full level (>0.45), not halve to 0.25; got {peak}"
+        );
     }
 }

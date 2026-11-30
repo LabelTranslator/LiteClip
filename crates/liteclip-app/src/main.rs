@@ -181,6 +181,26 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
+            Event::UserEvent(UserEvent::IncomingCallWake) => {
+                if let Some(ref aw) = active {
+                    aw.window.set_minimized(false);
+                    aw.window.set_visible(true);
+                    aw.window.set_focus();
+                } else {
+                    match open_app_window(
+                        event_loop_target,
+                        &backend,
+                        &mut web_context,
+                        &ui_dir,
+                        Some("squads"),
+                        proxy.clone(),
+                    ) {
+                        Ok(aw) => active = Some(aw),
+                        Err(e) => tracing::error!("Failed to wake window for incoming call: {e:#}"),
+                    }
+                }
+            }
+
             Event::UserEvent(UserEvent::EvalJs(js)) => {
                 if let Some(ref aw) = active {
                     let _ = aw.webview.evaluate_script(&js);

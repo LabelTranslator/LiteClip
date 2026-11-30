@@ -310,6 +310,17 @@
                 <button class="btn select" id="voiceOutputBtn" aria-haspopup="menu"><span>Default</span><svg data-i="chevron" class="chev"></svg></button>
               </div>
               <label class="set-row">
+                <span class="set-label"><b>Automatic gain control</b><span>Automatically boosts quiet microphones to clear Discord loudness.</span></span>
+                <input type="checkbox" class="toggle" data-setting="voiceAutoGain">
+              </label>
+              <div class="set-row">
+                <span class="set-label"><b>Microphone input gain</b><span>Extra loudness trim for your microphone.</span></span>
+                <div class="set-vol">
+                  <input type="range" id="voiceInGain" min="0" max="2" step="0.05" value="1" aria-label="Microphone input gain">
+                  <span id="voiceInGainText">100%</span>
+                </div>
+              </div>
+              <label class="set-row">
                 <span class="set-label"><b>AI noise suppression</b><span>Filter keyboard clicks and fan noise with RNNoise.</span></span>
                 <input type="checkbox" class="toggle" data-setting="voiceNoiseSuppression">
               </label>

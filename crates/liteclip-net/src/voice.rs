@@ -13,9 +13,10 @@ use tracing::{debug, info, warn};
 
 use crate::client::WsHandle;
 use crate::dsp::{
-    JitterBuffer, JitterPop, OPUS_FRAME_SAMPLES, OpusVoiceDecoder, OpusVoiceEncoder,
-    SimpleResampler, VOICE_SAMPLE_RATE, VoiceActivityDetector, VoiceNoiseSuppressor,
-    compute_rms_and_db,
+    ActiveChannelDownmixer, AutomaticGainControl, HighPassFilter, JitterBuffer, JitterPop,
+    OPUS_FRAME_SAMPLES, OpusVoiceDecoder, OpusVoiceEncoder, SimpleResampler, VOICE_SAMPLE_RATE,
+    VoiceActivityDetector, VoiceNoiseSuppressor, apply_gain_in_place, compute_rms_and_db,
+    soft_limit,
 };
 
 /// Callback receiving every decoded 20ms remote speaker frame `(speaker_name, pcm_48k_mono_960, qpc_now)`
@@ -37,6 +38,8 @@ pub enum VoiceTransportMode {
 #[derive(Debug, Clone)]
 pub struct VoiceSettings {
     pub noise_suppression: bool,
+    pub auto_gain_control: bool,
+    pub input_gain: f32,
     pub vad_threshold_db: f32,
     pub push_to_talk: bool,
     pub ptt_active: bool,
@@ -51,7 +54,9 @@ impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
             noise_suppression: true,
-            vad_threshold_db: -42.0,
+            auto_gain_control: true,
+            input_gain: 1.0,
+            vad_threshold_db: -50.0,
             push_to_talk: false,
             ptt_active: false,
             muted: false,
@@ -142,6 +147,7 @@ pub fn list_output_devices() -> Vec<String> {
 struct SpeakerRxPipeline {
     jitter: JitterBuffer,
     decoder: OpusVoiceDecoder,
+    rx_agc: AutomaticGainControl,
 }
 
 impl SpeakerRxPipeline {
@@ -150,6 +156,7 @@ impl SpeakerRxPipeline {
         Some(Self {
             jitter: JitterBuffer::new(),
             decoder,
+            rx_agc: AutomaticGainControl::for_remote_speaker(),
         })
     }
 }
@@ -537,7 +544,7 @@ impl VoiceEngine {
     }
 
     pub fn set_peer_volume(&self, user_id: &str, vol: f32) {
-        let clamped = vol.clamp(0.0, 2.0);
+        let clamped = vol.clamp(0.0, 3.0);
         let mut peers = self.shared.peers.lock();
         let entry = peers
             .local_prefs
@@ -581,6 +588,14 @@ impl VoiceEngine {
 
     pub fn set_noise_suppression(&self, enabled: bool) {
         self.shared.settings.lock().noise_suppression = enabled;
+    }
+
+    pub fn set_auto_gain_control(&self, enabled: bool) {
+        self.shared.settings.lock().auto_gain_control = enabled;
+    }
+
+    pub fn set_input_gain(&self, gain: f32) {
+        self.shared.settings.lock().input_gain = gain.clamp(0.0, 2.5);
     }
 
     pub fn set_vad_threshold(&self, threshold_db: f32) {
@@ -894,6 +909,8 @@ fn capture_tx_loop(
     my_speaker_id: u32,
     udp_token: u64,
 ) {
+    let mut hpf = HighPassFilter::default();
+    let mut mic_agc = AutomaticGainControl::for_mic();
     let mut suppressor = VoiceNoiseSuppressor::new();
     let init_thresh = shared.settings.lock().vad_threshold_db;
     let mut vad = VoiceActivityDetector::new(init_thresh);
@@ -946,6 +963,19 @@ fn capture_tx_loop(
                 continue;
             }
 
+            // 1. Remove DC offset / desk rumble before AGC & RNNoise.
+            hpf.process_in_place(&mut frame);
+
+            // 2. Discord-style speech-aware AGC brings quiet mics up to -15.5 dBFS BEFORE RNNoise
+            //    so RNNoise separates voice cleanly instead of suppressing quiet speech!
+            if settings.auto_gain_control {
+                mic_agc.process_in_place(&mut frame);
+            }
+
+            // 3. Apply user manual input gain with transparent soft limiter.
+            apply_gain_in_place(&mut frame, settings.input_gain);
+
+            // 4. AI Noise Suppression (RNNoise).
             let (processed, rnnoise_vad) = if settings.noise_suppression {
                 let (out, prob) = suppressor.process_frame(&frame);
                 (out, Some(prob))
@@ -1059,13 +1089,16 @@ fn run_mixer_tick(shared: &Arc<VoiceShared>) {
         for (&speaker_id, pipeline) in pipelines.iter_mut() {
             match pipeline.jitter.pop() {
                 JitterPop::Packet(opus_bytes) => {
-                    if let Ok(pcm) = pipeline.decoder.decode_i16(&opus_bytes) {
+                    if let Ok(mut pcm) = pipeline.decoder.decode_i16(&opus_bytes) {
+                        // Gently normalize quiet remote speakers toward Discord loudness.
+                        pipeline.rx_agc.process_in_place(&mut pcm);
                         let (rms, _) = compute_rms_and_db(&pcm);
                         decoded_frames.push((speaker_id, pcm, rms));
                     }
                 }
                 JitterPop::Plc => {
-                    if let Ok(pcm) = pipeline.decoder.decode_plc() {
+                    if let Ok(mut pcm) = pipeline.decoder.decode_plc() {
+                        pipeline.rx_agc.process_in_place(&mut pcm);
                         let (rms, _) = compute_rms_and_db(&pcm);
                         decoded_frames.push((speaker_id, pcm, rms));
                     }
@@ -1135,10 +1168,7 @@ fn run_mixer_tick(shared: &Arc<VoiceShared>) {
     // Soft-limit mixed audio and push into playback ring buffer.
     let mut out_frame = [0i16; OPUS_FRAME_SAMPLES];
     for i in 0..OPUS_FRAME_SAMPLES {
-        let mut x = mix_acc[i] * master_volume;
-        if x.abs() > 0.9 {
-            x = x.signum() * (0.9 + 0.1 * ((x.abs() - 0.9) / 0.1).tanh());
-        }
+        let x = soft_limit(mix_acc[i] * master_volume);
         out_frame[i] = (x * 32767.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
     }
 
@@ -1225,7 +1255,9 @@ fn open_input_stream(
 
     let err_fn = |err| warn!(error = %err, "cpal input stream error");
 
+    let mut downmixer = ActiveChannelDownmixer::new(channels);
     let mut resampler = SimpleResampler::new(in_rate, VOICE_SAMPLE_RATE, 1);
+    let mut scratch_f32 = Vec::<f32>::new();
     let mut mono_buf = Vec::<f32>::new();
     let mut resampled_f32 = Vec::<f32>::new();
 
@@ -1236,6 +1268,7 @@ fn open_input_stream(
                 downmix_and_send_f32(
                     data,
                     channels,
+                    &mut downmixer,
                     &mut resampler,
                     &mut mono_buf,
                     &mut resampled_f32,
@@ -1248,20 +1281,17 @@ fn open_input_stream(
         cpal::SampleFormat::I16 => device.build_input_stream(
             &config,
             move |data: &[i16], _| {
-                mono_buf.clear();
-                for frame in data.chunks_exact(channels) {
-                    let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
-                    mono_buf.push(sum / channels as f32);
-                }
-                resampled_f32.clear();
-                resampler.process_f32(&mono_buf, &mut resampled_f32);
-                let pcm: Vec<i16> = resampled_f32
-                    .iter()
-                    .map(|&s| (s * 32767.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
-                    .collect();
-                if !pcm.is_empty() {
-                    let _ = cap_tx.try_send(pcm);
-                }
+                scratch_f32.clear();
+                scratch_f32.extend(data.iter().map(|&s| s as f32 / 32768.0));
+                downmix_and_send_f32(
+                    &scratch_f32,
+                    channels,
+                    &mut downmixer,
+                    &mut resampler,
+                    &mut mono_buf,
+                    &mut resampled_f32,
+                    &cap_tx,
+                );
             },
             err_fn,
             None,
@@ -1269,23 +1299,17 @@ fn open_input_stream(
         cpal::SampleFormat::U16 => device.build_input_stream(
             &config,
             move |data: &[u16], _| {
-                mono_buf.clear();
-                for frame in data.chunks_exact(channels) {
-                    let sum: f32 = frame
-                        .iter()
-                        .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                        .sum();
-                    mono_buf.push(sum / channels as f32);
-                }
-                resampled_f32.clear();
-                resampler.process_f32(&mono_buf, &mut resampled_f32);
-                let pcm: Vec<i16> = resampled_f32
-                    .iter()
-                    .map(|&s| (s * 32767.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
-                    .collect();
-                if !pcm.is_empty() {
-                    let _ = cap_tx.try_send(pcm);
-                }
+                scratch_f32.clear();
+                scratch_f32.extend(data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0));
+                downmix_and_send_f32(
+                    &scratch_f32,
+                    channels,
+                    &mut downmixer,
+                    &mut resampler,
+                    &mut mono_buf,
+                    &mut resampled_f32,
+                    &cap_tx,
+                );
             },
             err_fn,
             None,
@@ -1314,20 +1338,13 @@ fn open_input_stream(
 fn downmix_and_send_f32(
     data: &[f32],
     channels: usize,
+    downmixer: &mut ActiveChannelDownmixer,
     resampler: &mut SimpleResampler,
     mono_buf: &mut Vec<f32>,
     resampled_f32: &mut Vec<f32>,
     cap_tx: &std_mpsc::SyncSender<Vec<i16>>,
 ) {
-    mono_buf.clear();
-    if channels <= 1 {
-        mono_buf.extend_from_slice(data);
-    } else {
-        for frame in data.chunks_exact(channels) {
-            let sum: f32 = frame.iter().copied().sum();
-            mono_buf.push(sum / channels as f32);
-        }
-    }
+    downmixer.downmix_f32(data, channels, mono_buf);
     resampled_f32.clear();
     resampler.process_f32(mono_buf, resampled_f32);
     let pcm: Vec<i16> = resampled_f32
