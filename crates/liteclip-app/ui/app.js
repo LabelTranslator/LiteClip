@@ -75,6 +75,9 @@ const ICONS = {
   smile: '<circle cx="12" cy="12" r="8.5"/><path d="M8.5 14.5a4.2 4.2 0 0 0 7 0"/><circle cx="9.2" cy="10" r=".8" fill="currentColor" stroke="none"/><circle cx="14.8" cy="10" r=".8" fill="currentColor" stroke="none"/>',
   more: '<circle cx="6" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.4" fill="currentColor" stroke="none"/>',
   crown: '<path d="M3.5 17.5 5 8.5l4.5 3.5L12 6.5l2.5 5.5L19 8.5l1.5 9z"/>',
+  pin: '<path d="M15 4.5 19.5 9l-2 2-3.5-1-3.5 3.5 1 3.5-1.5 1.5-4.5-4.5L7 12.5l3.5 1L14 10l-1-3.5zM5 19l4.5-4.5"/>',
+  ban: '<circle cx="12" cy="12" r="8.5"/><path d="M6.2 6.2 17.8 17.8"/>',
+  bellOff: '<path d="M18 15.5V11a6 6 0 0 0-9.3-5M6 10.5V15l-2 2h11M9.5 19a2.5 2.5 0 0 0 5 0M3.5 3.5 20.5 20.5"/>',
 };
 const icon = (n, cls = '') => `<svg viewBox="0 0 24 24" class="${cls}" aria-hidden="true">${ICONS[n]}</svg>`;
 const LOGO = '<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13.5"/><circle cx="16" cy="16" r="7"/></svg>';
@@ -359,7 +362,10 @@ function back() {
   show(S.listView);
   cardCache.get(id)?.el.focus({ preventScroll: true });
 }
-for (const b of $$('.nav-item')) b.addEventListener('click', () => navigateTo(b.dataset.nav));
+for (const b of $$('.nav-item')) b.addEventListener('click', () => {
+  if (b.dataset.nav === 'squads') window.__socialOpenHome?.();
+  navigateTo(b.dataset.nav);
+});
 function navigateTo(view) {
   if (S.view === 'settings' && view !== 'settings' && dirty()) {
     const dup = dupKeys(SET.draft?.hotkeys ?? []).size > 0;
@@ -2364,7 +2370,7 @@ function createMock() {
     return { state: 'connected', text: `Connected · ${squadPeers.length} friends online: ${squadPeers.join(', ')}`, peers: [...squadPeers] };
   };
   const state = {
-    version: '2.5.0', recording: { state: 'recording', text: recText() }, encoder: 'NVIDIA', storage: { usedBytes: 0, capBytes: 0 }, settings, medal: null,
+    version: '2.6.0', recording: { state: 'recording', text: recText() }, encoder: 'NVIDIA', storage: { usedBytes: 0, capBytes: 0 }, settings, medal: null,
     squad: buildSquadState(),
     display: { refreshHz: 270, matchFps: 135 },
   };

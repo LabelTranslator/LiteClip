@@ -51,6 +51,8 @@ pub struct UserPublic {
     pub created_at: i64,
     #[serde(default)]
     pub online: bool,
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +256,8 @@ pub struct ChatMessage {
     pub reply_to_preview: Option<String>,
     #[serde(default)]
     pub reactions: Vec<ReactionSummary>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

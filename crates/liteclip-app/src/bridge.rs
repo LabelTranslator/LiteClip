@@ -658,6 +658,21 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
             Ok(serde_json::to_value(detail)?)
         }
 
+        "kickSquadMember" => {
+            let squad_id = req_str(a, "squadId")?;
+            let user_id = req_str(a, "userId")?;
+            let detail = b
+                .rt
+                .block_on(b.client.kick_squad_member(squad_id, user_id))?;
+            Ok(serde_json::to_value(detail)?)
+        }
+
+        "deleteSquad" => {
+            let squad_id = req_str(a, "squadId")?;
+            b.rt.block_on(b.client.delete_squad(squad_id))?;
+            Ok(Value::Null)
+        }
+
         "createChannel" => {
             let squad_id = req_str(a, "squadId")?;
             let name = req_str(a, "name")?.trim().to_string();
@@ -858,9 +873,12 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
             let channel_id = req_str(a, "channelId")?;
             let before = a.get("before").and_then(|v| v.as_i64());
             let limit = a.get("limit").and_then(|v| v.as_i64()).or(Some(80));
-            let mut msgs = b
-                .rt
-                .block_on(b.client.list_messages(channel_id, before, limit))?;
+            let q = a.get("q").and_then(|v| v.as_str());
+            let pinned = a.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut msgs = b.rt.block_on(
+                b.client
+                    .list_messages_filtered(channel_id, before, limit, q, pinned),
+            )?;
             for m in &mut msgs {
                 hydrate_message(&b.client, m);
             }
@@ -930,6 +948,13 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
                 .rt
                 .block_on(b.client.toggle_message_reaction(message_id, emoji))?;
             Ok(serde_json::to_value(reactions)?)
+        }
+
+        "togglePinMessage" => {
+            let message_id = req_str(a, "messageId")?;
+            let mut msg = b.rt.block_on(b.client.toggle_pin_message(message_id))?;
+            hydrate_message(&b.client, &mut msg);
+            Ok(serde_json::to_value(msg)?)
         }
 
         "sendTyping" => {
@@ -1069,6 +1094,12 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
             Ok(Value::Null)
         }
 
+        "closeDm" => {
+            let channel_id = req_str(a, "channelId")?;
+            b.rt.block_on(b.client.close_dm(channel_id))?;
+            Ok(Value::Null)
+        }
+
         "declineCall" => {
             b.clear_incoming_call();
             let channel_id = req_str(a, "channelId")?.to_string();
@@ -1079,11 +1110,35 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         }
 
         "setPresenceStatus" => {
-            let status = a.get("status").and_then(|v| v.as_str()).unwrap_or("online");
+            let status = match a.get("status").and_then(|v| v.as_str()).unwrap_or("online") {
+                "idle" => "idle",
+                "dnd" => "dnd",
+                _ => "online",
+            };
+            *b.presence_status.lock() = status.to_string();
             b.dnd.store(status == "dnd", Ordering::Relaxed);
             if status == "dnd" {
                 b.tones.stop_ring();
             }
+            if let Some(ws) = b.ws_handle.lock().clone() {
+                let _ = ws.send_event(ClientEvent::UpdatePresence {
+                    status: status.to_string(),
+                });
+            }
+            Ok(Value::Null)
+        }
+
+        "setMutedChannels" => {
+            let ids = a
+                .get("channelIds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            *b.muted_channels.lock() = ids;
             Ok(Value::Null)
         }
 
@@ -1119,6 +1174,32 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         "removeFriend" => {
             let user_id = req_str(a, "userId")?;
             b.rt.block_on(b.client.remove_friend(user_id))?;
+            Ok(Value::Null)
+        }
+
+        "listBlocked" => {
+            let users = b.rt.block_on(b.client.list_blocked())?;
+            {
+                let mut set = b.blocked_ids.lock();
+                set.clear();
+                for u in &users {
+                    set.insert(u.id.clone());
+                }
+            }
+            Ok(serde_json::to_value(users)?)
+        }
+
+        "blockUser" => {
+            let user_id = req_str(a, "userId")?;
+            let blocked = b.rt.block_on(b.client.block_user(user_id))?;
+            b.blocked_ids.lock().insert(blocked.id.clone());
+            Ok(serde_json::to_value(blocked)?)
+        }
+
+        "unblockUser" => {
+            let user_id = req_str(a, "userId")?;
+            b.rt.block_on(b.client.unblock_user(user_id))?;
+            b.blocked_ids.lock().remove(user_id);
             Ok(Value::Null)
         }
 

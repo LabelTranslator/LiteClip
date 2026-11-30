@@ -1172,7 +1172,7 @@ async fn test_5_realtime_ws_chat_presence_and_voice_udp_ws_bridge() {
     }
 
     recv_ws_matching(&mut alice_ws, |ev| match ev {
-        ServerEvent::PresenceUpdated { user_id, online }
+        ServerEvent::PresenceUpdated { user_id, online, .. }
             if user_id == bob.user.id && online =>
         {
             Some(())
@@ -1484,7 +1484,7 @@ async fn test_5_realtime_ws_chat_presence_and_voice_udp_ws_bridge() {
                 {
                     got_voice_left = true;
                 }
-                ServerEvent::PresenceUpdated { user_id, online }
+                ServerEvent::PresenceUpdated { user_id, online, .. }
                     if user_id == alice.user.id && !online =>
                 {
                     got_offline = true;
@@ -2186,5 +2186,294 @@ async fn test_10_add_friend_and_dm_by_display_name_or_at_handle() {
         .unwrap();
     assert_eq!(dm.peer.id, bob.user.id);
 
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_11_blocks_close_dm_pins_kick_delete_and_presence() {
+    let h = TestHarness::start().await;
+    let alice = h.register("alice11", "pass1234", Some("Alice")).await;
+    let bob = h.register("bob11", "pass1234", Some("Bob")).await;
+
+    // 1. Create DM, send a message, pin it, search for it, then close the DM
+    let dm: DmConversation = h
+        .client
+        .post(format!("{}/api/dms", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&CreateDmRequest {
+            username: "bob11".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let msg: ChatMessage = h
+        .client
+        .post(format!("{}/api/channels/{}/messages", h.base_url, dm.channel_id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&SendMessageRequest {
+            content: "Meet at mirage A site".into(),
+            clip_id: None,
+            attachment_id: None,
+            reply_to_id: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!msg.pinned);
+
+    let pinned: ChatMessage = h
+        .client
+        .post(format!("{}/api/messages/{}/pin", h.base_url, msg.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pinned.pinned);
+
+    let searched: Vec<ChatMessage> = h
+        .client
+        .get(format!(
+            "{}/api/channels/{}/messages?q=mirage",
+            h.base_url, dm.channel_id
+        ))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(searched.len(), 1);
+    assert!(searched[0].pinned);
+
+    // Close DM for Alice -> disappears from Alice's list, still present for Bob
+    let close_resp = h
+        .client
+        .delete(format!("{}/api/dms/{}", h.base_url, dm.channel_id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(close_resp.status(), StatusCode::NO_CONTENT);
+
+    let alice_dms: Vec<DmConversation> = h
+        .client
+        .get(format!("{}/api/dms", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(alice_dms.is_empty());
+
+    // Bob sends a new message -> DM automatically reopens in Alice's list!
+    let _bob_msg: ChatMessage = h
+        .client
+        .post(format!("{}/api/channels/{}/messages", h.base_url, dm.channel_id))
+        .header(AUTHORIZATION, TestHarness::bearer(&bob.token))
+        .json(&SendMessageRequest {
+            content: "On my way!".into(),
+            clip_id: None,
+            attachment_id: None,
+            reply_to_id: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let alice_dms_after: Vec<DmConversation> = h
+        .client
+        .get(format!("{}/api/dms", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_dms_after.len(), 1);
+
+    // 2. Live Presence status sync (Idle / DND)
+    let (mut alice_ws, _) = connect_async(format!("{}?token={}", h.ws_url, alice.token))
+        .await
+        .unwrap();
+    let _ = recv_ws_event(&mut alice_ws).await; // Authenticated
+    let _ = recv_ws_event(&mut alice_ws).await; // VoiceStateSnapshot
+    let (mut bob_ws, _) = connect_async(format!("{}?token={}", h.ws_url, bob.token))
+        .await
+        .unwrap();
+    let _ = recv_ws_event(&mut bob_ws).await;
+    let _ = recv_ws_event(&mut bob_ws).await;
+
+    send_ws_event(
+        &mut bob_ws,
+        &ClientEvent::UpdatePresence {
+            status: "dnd".into(),
+        },
+    )
+    .await;
+    let st = recv_ws_matching(&mut alice_ws, |ev| match ev {
+        ServerEvent::PresenceUpdated {
+            user_id,
+            online,
+            status,
+        } if user_id == bob.user.id && online && status.as_deref() == Some("dnd") => status,
+        _ => None,
+    })
+    .await;
+    assert_eq!(st, "dnd");
+
+    // 3. Blocking removes friendship, blocks DMs & friend requests, then unblocking restores access
+    let _: FriendEntry = h
+        .client
+        .post(format!("{}/api/friends/request", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&AddFriendRequest {
+            username: "bob11".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let blocked_u: UserPublic = h
+        .client
+        .post(format!("{}/api/blocks/{}", h.base_url, bob.user.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(blocked_u.id, bob.user.id);
+
+    let blocked_list: Vec<UserPublic> = h
+        .client
+        .get(format!("{}/api/blocks", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(blocked_list.len(), 1);
+
+    let dm_blocked = h
+        .client
+        .post(format!("{}/api/channels/{}/messages", h.base_url, dm.channel_id))
+        .header(AUTHORIZATION, TestHarness::bearer(&bob.token))
+        .json(&SendMessageRequest {
+            content: "Can you hear me?".into(),
+            clip_id: None,
+            attachment_id: None,
+            reply_to_id: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dm_blocked.status(), StatusCode::FORBIDDEN);
+
+    let fr_blocked = h
+        .client
+        .post(format!("{}/api/friends/request", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&bob.token))
+        .json(&AddFriendRequest {
+            username: "alice11".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fr_blocked.status(), StatusCode::FORBIDDEN);
+
+    let unblock_resp = h
+        .client
+        .delete(format!("{}/api/blocks/{}", h.base_url, bob.user.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unblock_resp.status(), StatusCode::NO_CONTENT);
+
+    // 4. Kick member & Delete Server
+    let sq: SquadDetail = h
+        .client
+        .post(format!("{}/api/squads", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&CreateSquadRequest {
+            name: "Mod Squad".into(),
+            icon_color: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: SquadDetail = h
+        .client
+        .post(format!("{}/api/squads/join", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&bob.token))
+        .json(&JoinSquadRequest {
+            invite_code: sq.squad.invite_code.clone(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let after_kick: SquadDetail = h
+        .client
+        .delete(format!(
+            "{}/api/squads/{}/members/{}",
+            h.base_url, sq.squad.id, bob.user.id
+        ))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_kick.members.len(), 1);
+
+    let kicked_ev = recv_ws_matching(&mut bob_ws, |ev| match ev {
+        ServerEvent::SquadRemoved { squad_id } if squad_id == sq.squad.id => Some(squad_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(kicked_ev, sq.squad.id);
+
+    let del_resp = h
+        .client
+        .delete(format!("{}/api/squads/{}", h.base_url, sq.squad.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    let _ = alice_ws.close(None).await;
+    let _ = bob_ws.close(None).await;
     h.server.shutdown().await;
 }

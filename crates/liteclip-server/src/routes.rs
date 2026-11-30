@@ -163,9 +163,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Squads
         .route("/api/squads", get(list_squads).post(create_squad))
         .route("/api/squads/join", post(join_squad))
-        .route("/api/squads/{id}", get(get_squad_detail).patch(update_squad))
+        .route(
+            "/api/squads/{id}",
+            get(get_squad_detail).patch(update_squad).delete(delete_squad),
+        )
         .route("/api/squads/{id}/invite", post(regenerate_invite))
         .route("/api/squads/{id}/members", post(add_squad_member))
+        .route(
+            "/api/squads/{id}/members/{user_id}",
+            delete(kick_squad_member),
+        )
         .route("/api/squads/{id}/leave", delete(leave_squad))
         // Channels
         .route("/api/squads/{id}/channels", post(create_channel))
@@ -209,9 +216,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/messages/{message_id}/reactions",
             post(toggle_message_reaction),
         )
+        .route("/api/messages/{message_id}/pin", post(toggle_pin_message))
         .route("/api/attachments/{att_id}", get(get_attachment))
-        // Direct Messages, Group Chats & Friends
+        // Direct Messages, Group Chats, Friends & Blocks
         .route("/api/dms", get(list_dms).post(create_dm))
+        .route("/api/dms/{channel_id}", delete(close_dm))
         .route("/api/groups", post(create_group_dm))
         .route("/api/groups/{channel_id}", patch(update_group_dm))
         .route("/api/groups/{channel_id}/members", post(add_group_member))
@@ -220,6 +229,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/friends/request", post(send_friend_request))
         .route("/api/friends/{user_id}/accept", post(accept_friend_request))
         .route("/api/friends/{user_id}", delete(remove_friend))
+        .route("/api/blocks", get(list_blocked))
+        .route("/api/blocks/{user_id}", post(block_user).delete(unblock_user))
         .route("/api/users/search", get(search_users))
         // Browser watch page & WebSocket
         .route("/watch/{clip_id}", get(watch_clip_page))
@@ -664,6 +675,80 @@ async fn leave_squad(
     }
 
     for (clip_id, has_thumb) in left_squad.deleted_clips {
+        let _ = tokio::fs::remove_file(state.clip_path(&clip_id)).await;
+        if has_thumb {
+            let _ = tokio::fs::remove_file(state.thumb_path(&clip_id)).await;
+        }
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn kick_squad_member(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath((squad_id, target_user_id)): AxumPath<(String, String)>,
+) -> ApiResult<Json<SquadDetail>> {
+    let voice_channel_ids =
+        state
+            .db
+            .kick_squad_member(&squad_id, &user.id, &target_user_id)?;
+
+    if let Some(left) = state
+        .voice_hub
+        .leave_user_if_in_channels(&target_user_id, &voice_channel_ids)
+    {
+        state.broadcast_to_squad(
+            &squad_id,
+            &ServerEvent::VoiceUserLeft {
+                channel_id: left.channel_id,
+                user_id: left.user_id,
+                speaker_id: left.speaker_id,
+            },
+            None,
+        );
+    }
+
+    state.ws_hub.send_to_users(
+        std::slice::from_ref(&target_user_id),
+        &ServerEvent::SquadRemoved {
+            squad_id: squad_id.clone(),
+        },
+        None,
+    );
+
+    let detail = state.build_squad_detail(&squad_id)?;
+    state.broadcast_to_squad(
+        &squad_id,
+        &ServerEvent::SquadUpdated {
+            squad: detail.squad.clone(),
+        },
+        None,
+    );
+    Ok(Json(detail))
+}
+
+async fn delete_squad(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let (member_ids, voice_channel_ids, deleted_clips) =
+        state.db.delete_squad(&squad_id, &user.id)?;
+
+    for uid in &member_ids {
+        let _ = state
+            .voice_hub
+            .leave_user_if_in_channels(uid, &voice_channel_ids);
+    }
+
+    state.ws_hub.send_to_users(
+        &member_ids,
+        &ServerEvent::SquadRemoved { squad_id },
+        None,
+    );
+
+    for (clip_id, has_thumb) in deleted_clips {
         let _ = tokio::fs::remove_file(state.clip_path(&clip_id)).await;
         if has_thumb {
             let _ = tokio::fs::remove_file(state.thumb_path(&clip_id)).await;
@@ -1292,6 +1377,8 @@ async fn create_comment(
 struct MessagesQuery {
     before: Option<i64>,
     limit: Option<usize>,
+    q: Option<String>,
+    pinned: Option<bool>,
 }
 
 async fn list_messages(
@@ -1302,9 +1389,14 @@ async fn list_messages(
 ) -> ApiResult<Json<Vec<ChatMessage>>> {
     let _ = state.db.user_has_channel_access(&channel_id, &user.id)?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let messages = state
-        .db
-        .list_channel_messages(&channel_id, &user.id, query.before, limit)?;
+    let messages = state.db.list_channel_messages(
+        &channel_id,
+        &user.id,
+        query.before,
+        limit,
+        query.q.as_deref(),
+        query.pinned.unwrap_or(false),
+    )?;
     Ok(Json(messages))
 }
 
@@ -1415,6 +1507,22 @@ async fn toggle_message_reaction(
     Ok(Json(reactions))
 }
 
+async fn toggle_pin_message(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(message_id): AxumPath<String>,
+) -> ApiResult<Json<ChatMessage>> {
+    let message = state.db.toggle_pin_message(&message_id, &user.id)?;
+    state.broadcast_to_channel(
+        &message.channel_id,
+        &ServerEvent::MessageUpdated {
+            message: message.clone(),
+        },
+        None,
+    );
+    Ok(Json(message))
+}
+
 async fn upload_attachment(
     State(state): State<Arc<AppState>>,
     AuthUser(user): AuthUser,
@@ -1508,9 +1616,9 @@ async fn get_attachment(
 // ---- Direct Messages & Group Chats ----
 
 fn populate_dm_online(state: &AppState, dm: &mut DmConversation) {
-    dm.peer.online = state.ws_hub.is_online(&dm.peer.id);
+    state.ws_hub.hydrate_user_presence(&mut dm.peer);
     for m in &mut dm.members {
-        m.online = state.ws_hub.is_online(&m.id);
+        state.ws_hub.hydrate_user_presence(m);
     }
 }
 
@@ -1537,6 +1645,18 @@ async fn create_dm(
     let mut dm = state.db.get_or_create_dm(&user.id, username)?;
     populate_dm_online(&state, &mut dm);
     Ok(Json(dm))
+}
+
+async fn close_dm(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(channel_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let was_direct = state.db.close_dm(&channel_id, &user.id)?;
+    if !was_direct {
+        return leave_group_dm(State(state), AuthUser(user), AxumPath(channel_id)).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_group_dm(
@@ -1866,7 +1986,7 @@ async fn search_users(
 ) -> ApiResult<Json<Vec<UserPublic>>> {
     let mut users = state.db.search_users(&user.id, &query.q)?;
     for u in &mut users {
-        u.online = state.ws_hub.is_online(&u.id);
+        state.ws_hub.hydrate_user_presence(u);
     }
     Ok(Json(users))
 }
@@ -1877,7 +1997,7 @@ async fn list_friends(
 ) -> ApiResult<Json<Vec<FriendEntry>>> {
     let mut list = state.db.list_friends(&user.id)?;
     for entry in &mut list {
-        entry.user.online = state.ws_hub.is_online(&entry.user.id);
+        state.ws_hub.hydrate_user_presence(&mut entry.user);
     }
     Ok(Json(list))
 }
@@ -1893,8 +2013,8 @@ async fn send_friend_request(
     }
     let (mut for_requester, mut for_target, target_id) =
         state.db.send_friend_request(&user.id, username)?;
-    for_requester.user.online = state.ws_hub.is_online(&target_id);
-    for_target.user.online = state.ws_hub.is_online(&user.id);
+    state.ws_hub.hydrate_user_presence(&mut for_requester.user);
+    state.ws_hub.hydrate_user_presence(&mut for_target.user);
 
     state.ws_hub.send_to_users(
         std::slice::from_ref(&target_id),
@@ -1919,8 +2039,8 @@ async fn accept_friend_request(
     let (mut for_accepter, mut for_peer) = state
         .db
         .accept_friend_request(&user.id, &peer_user_id)?;
-    for_accepter.user.online = state.ws_hub.is_online(&peer_user_id);
-    for_peer.user.online = state.ws_hub.is_online(&user.id);
+    state.ws_hub.hydrate_user_presence(&mut for_accepter.user);
+    state.ws_hub.hydrate_user_presence(&mut for_peer.user);
 
     state.ws_hub.send_to_users(
         std::slice::from_ref(&peer_user_id),
@@ -1959,6 +2079,48 @@ async fn remove_friend(
             None,
         );
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_blocked(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Json<Vec<UserPublic>>> {
+    let users = state.db.list_blocked_users(&user.id)?;
+    Ok(Json(users))
+}
+
+async fn block_user(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(target_user_id): AxumPath<String>,
+) -> ApiResult<Json<UserPublic>> {
+    let (blocked, removed_friend) = state.db.block_user(&user.id, &target_user_id)?;
+    if removed_friend {
+        state.ws_hub.send_to_users(
+            std::slice::from_ref(&target_user_id),
+            &ServerEvent::FriendRemoved {
+                user_id: user.id.clone(),
+            },
+            None,
+        );
+        state.ws_hub.send_to_users(
+            std::slice::from_ref(&user.id),
+            &ServerEvent::FriendRemoved {
+                user_id: target_user_id,
+            },
+            None,
+        );
+    }
+    Ok(Json(blocked))
+}
+
+async fn unblock_user(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(target_user_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let _ = state.db.unblock_user(&user.id, &target_user_id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -81,6 +81,7 @@ struct WsClient {
 struct WsHubInner {
     connections: HashMap<u64, WsClient>,
     user_conns: HashMap<String, HashSet<u64>>,
+    user_status: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -99,9 +100,12 @@ impl WsHub {
                 tx,
             },
         );
-        let set = inner.user_conns.entry(user_id).or_default();
+        let set = inner.user_conns.entry(user_id.clone()).or_default();
         let was_empty = set.is_empty();
         set.insert(conn_id);
+        if was_empty {
+            inner.user_status.entry(user_id).or_insert_with(|| "online".into());
+        }
         was_empty
     }
 
@@ -114,6 +118,7 @@ impl WsHub {
             set.remove(&conn_id);
             if set.is_empty() {
                 inner.user_conns.remove(&client.user_id);
+                inner.user_status.remove(&client.user_id);
                 went_offline = true;
             }
         }
@@ -130,6 +135,47 @@ impl WsHub {
             .user_conns
             .get(user_id)
             .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn set_status(&self, user_id: &str, raw: &str) -> String {
+        let normalized = match raw.trim() {
+            "idle" => "idle",
+            "dnd" => "dnd",
+            _ => "online",
+        };
+        let mut inner = self.inner.write();
+        inner
+            .user_status
+            .insert(user_id.to_string(), normalized.to_string());
+        normalized.to_string()
+    }
+
+    pub fn status_of(&self, user_id: &str) -> Option<String> {
+        let inner = self.inner.read();
+        if !inner
+            .user_conns
+            .get(user_id)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return None;
+        }
+        Some(
+            inner
+                .user_status
+                .get(user_id)
+                .cloned()
+                .unwrap_or_else(|| "online".into()),
+        )
+    }
+
+    pub fn hydrate_user_presence(&self, u: &mut UserPublic) {
+        if let Some(st) = self.status_of(&u.id) {
+            u.online = true;
+            u.status = Some(st);
+        } else {
+            u.online = false;
+            u.status = Some("offline".into());
+        }
     }
 
     pub fn send_to_conn(&self, conn_id: u64, event: &ServerEvent) {
@@ -680,7 +726,7 @@ impl AppState {
         let squad = self.db.get_squad(squad_id)?;
         let mut members = self.db.get_squad_members(squad_id)?;
         for m in &mut members {
-            m.user.online = self.ws_hub.is_online(&m.user.id);
+            self.ws_hub.hydrate_user_presence(&mut m.user);
         }
         let channels = self.db.list_squad_channels(squad_id)?;
         let albums = self.db.list_squad_albums(squad_id)?;
@@ -722,11 +768,35 @@ impl AppState {
         }
     }
 
+    pub fn broadcast_incoming_call_filtered(
+        &self,
+        channel_id: &str,
+        caller_id: &str,
+        event: &ServerEvent,
+        except_conn: Option<u64>,
+    ) {
+        if let Ok(audience) = self.db.get_channel_audience(channel_id) {
+            let filtered: Vec<String> = audience
+                .into_iter()
+                .filter(|uid| {
+                    uid != caller_id && !self.db.has_blocked(uid, caller_id).unwrap_or(false)
+                })
+                .collect();
+            self.ws_hub.send_to_users(&filtered, event, except_conn);
+        }
+    }
+
     pub fn broadcast_presence(&self, user_id: &str, online: bool) {
         if let Ok(peers) = self.db.get_presence_peers(user_id) {
+            let status = if online {
+                self.ws_hub.status_of(user_id).or_else(|| Some("online".into()))
+            } else {
+                Some("offline".into())
+            };
             let ev = ServerEvent::PresenceUpdated {
                 user_id: user_id.to_string(),
                 online,
+                status,
             };
             self.ws_hub.send_to_users(&peers, &ev, None);
         }

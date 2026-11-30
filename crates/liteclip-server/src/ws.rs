@@ -394,8 +394,9 @@ fn handle_client_event(
                 } else {
                     caller_pub.display_name.clone()
                 };
-                state.broadcast_to_channel(
+                state.broadcast_incoming_call_filtered(
                     &channel_id,
+                    user_id,
                     &ServerEvent::IncomingCall {
                         channel_id: channel_id.clone(),
                         channel_name,
@@ -460,6 +461,11 @@ fn handle_client_event(
                     None,
                 );
             }
+        }
+
+        ClientEvent::UpdatePresence { status } => {
+            state.ws_hub.set_status(user_id, &status);
+            state.broadcast_presence(user_id, true);
         }
 
         ClientEvent::Ping { ts } => {

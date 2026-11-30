@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -8,7 +8,7 @@ use liteclip_core::{
     ClipEntry, Config, Ffmpeg, Library, MedalClip, TimelineData, clock, medal, updater, win32,
 };
 use liteclip_net::{CallTonePlayer, SfxKind, SquadClient, VoiceEngine, WsHandle, WsIncoming};
-use liteclip_protocol::{FriendStatus, ServerEvent, UserPublic, VoiceRoomState};
+use liteclip_protocol::{ClientEvent, FriendStatus, ServerEvent, UserPublic, VoiceRoomState};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
@@ -68,6 +68,9 @@ pub struct AppBackend {
     pub active_voice_squad_id: Mutex<Option<String>>,
     pub pending_incoming_call: Mutex<Option<Value>>,
     pub dnd: AtomicBool,
+    pub presence_status: Mutex<String>,
+    pub blocked_ids: Mutex<HashSet<String>>,
+    pub muted_channels: Mutex<HashSet<String>>,
     pub tones: CallTonePlayer,
 
     // Medal background import state
@@ -137,6 +140,9 @@ impl AppBackend {
             active_voice_squad_id: Mutex::new(None),
             pending_incoming_call: Mutex::new(None),
             dnd: AtomicBool::new(false),
+            presence_status: Mutex::new("online".into()),
+            blocked_ids: Mutex::new(HashSet::new()),
+            muted_channels: Mutex::new(HashSet::new()),
             tones: CallTonePlayer::new(),
             medal_scan_cache: Mutex::new(None),
             medal_job: Mutex::new(None),
@@ -491,6 +497,12 @@ impl AppBackend {
             ServerEvent::Authenticated { .. } => {
                 self.ws_connected.store(true, Ordering::Relaxed);
                 self.voice_rooms.lock().clear();
+                let st = self.presence_status.lock().clone();
+                if st != "online"
+                    && let Some(ws) = self.ws_handle.lock().clone()
+                {
+                    let _ = ws.send_event(ClientEvent::UpdatePresence { status: st });
+                }
             }
             ServerEvent::VoiceJoined {
                 channel_id,
@@ -600,7 +612,9 @@ impl AppBackend {
                     .lock()
                     .as_ref()
                     .is_some_and(|m| m.id == message.author_id);
-                if !is_mine && !self.dnd.load(Ordering::Relaxed) {
+                let is_blocked = self.blocked_ids.lock().contains(&message.author_id);
+                let is_muted = self.muted_channels.lock().contains(&message.channel_id);
+                if !is_mine && !is_blocked && !is_muted && !self.dnd.load(Ordering::Relaxed) {
                     self.tones.play(SfxKind::MessageIn, self.output_device_opt());
                 }
             }

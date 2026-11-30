@@ -20,7 +20,21 @@
     ['heart', '❤️'],
   ];
   const QUICK_MSG_REACTIONS = ['🔥', '😂', '❤️'];
+  const EMOJI_PICKER_LIST = [
+    '🔥', '😂', '❤️', '💀', '👏', '👍',
+    '👎', '😭', '🤣', '😎', '🫡', '🤝',
+    '🎯', '🏆', '💯', '🎮', '⚡', '🚀',
+    '👀', '🙌', '🙏', '🤯', '😤', '🥳',
+    '😈', '🤡', '🥶', '🫶', '✅', '❌',
+  ];
   const SERVER_COLORS = ['#e5484d', '#6366f1', '#3b82f6', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#06b6d4'];
+
+  const loadMutedSet = () => {
+    try {
+      const raw = JSON.parse(store.get('mutedChannels') || '[]');
+      return new Set(Array.isArray(raw) ? raw.filter(x => typeof x === 'string') : []);
+    } catch { return new Set(); }
+  };
 
   const SO = {
     user: null,
@@ -29,10 +43,10 @@
     authMode: 'login',
     showCustomServer: false,
 
-    // 3-column navigation state
-    space: 'squad', // 'home' | 'squad'
+    // 3-column navigation state — always start on Home (Friends & DMs)
+    space: 'home', // 'home' | 'squad'
     homeSection: 'friends', // 'friends' | 'dm'
-    friendsTab: 'online', // 'online' | 'all' | 'pending' | 'add'
+    friendsTab: 'online', // 'online' | 'all' | 'pending' | 'blocked' | 'add'
     section: 'clips', // 'clips' | 'channel' (when space === 'squad')
 
     squads: [],
@@ -47,6 +61,9 @@
     messages: new Map(), // channelId -> ChatMessage[]
     dms: [],
     friends: [],
+    blocked: [],
+    revealedBlockedMsgs: new Set(),
+    mutedChannels: loadMutedSet(),
     searchUsers: [],
     friendSearchText: '',
     friendSearchTimer: 0,
@@ -56,6 +73,11 @@
     // Rich chat transient state
     replyTo: null, // ChatMessage | null
     editingMsg: null, // ChatMessage | null
+    chatSearch: '',
+    chatSearchResults: null, // ChatMessage[] | null
+    chatSearchTimer: 0,
+    showPins: false,
+    pinnedMsgs: [],
     typing: new Map(), // channelId -> Map<userId, { name, until }>
     lastTypingSent: 0,
     unread: new Set(), // channelId
@@ -118,7 +140,131 @@
     if (SO.space === 'squad' && SO.section === 'channel') return SO.activeChannelId || null;
     return null;
   };
-  const statusLabel = s => ({ online: 'Online', idle: 'Idle', dnd: 'Do Not Disturb' }[s] || 'Online');
+  const statusLabel = s => ({ online: 'Online', idle: 'Idle', dnd: 'Do Not Disturb', offline: 'Offline' }[s] || 'Online');
+  const userStatus = u => {
+    if (!u) return 'offline';
+    if (u.status && u.status !== 'offline') return u.online === false ? 'offline' : u.status;
+    return u.online ? 'online' : 'offline';
+  };
+  const statusDotClass = u => {
+    const st = userStatus(u);
+    if (st === 'online') return ' on';
+    if (st === 'idle') return ' idle';
+    if (st === 'dnd') return ' dnd';
+    return '';
+  };
+  const isBlocked = uid => !!uid && SO.blocked.some(u => u.id === uid);
+  const isChannelMuted = chId => !!chId && SO.mutedChannels.has(chId);
+  function syncMutedChannels() {
+    store.set('mutedChannels', JSON.stringify([...SO.mutedChannels]));
+    call('setMutedChannels', { channelIds: [...SO.mutedChannels] }).catch(() => {});
+  }
+  function toggleChannelMute(chId, label) {
+    if (!chId) return;
+    if (SO.mutedChannels.has(chId)) {
+      SO.mutedChannels.delete(chId);
+      toast(`Unmuted ${label || 'channel'}`, 'info');
+    } else {
+      SO.mutedChannels.add(chId);
+      SO.unread.delete(chId);
+      toast(`Muted notifications for ${label || 'channel'}`, 'info');
+    }
+    syncMutedChannels();
+    renderAllSocial();
+  }
+  function sameDay(a, b) {
+    const da = new Date(a), db = new Date(b);
+    return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
+  }
+  function formatDayDivider(ms) {
+    const d = new Date(ms);
+    const today = new Date();
+    if (sameDay(d, today)) return 'Today';
+    const yest = new Date(today);
+    yest.setDate(today.getDate() - 1);
+    if (sameDay(d, yest)) return 'Yesterday';
+    return d.toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' });
+  }
+  function formatMessageContent(raw) {
+    if (!raw) return '';
+    // Extract fenced code blocks first so inner text stays verbatim.
+    const blocks = [];
+    let s = String(raw).replace(/```(?:[a-z0-9_-]+\n)?([\s\S]*?)```/gi, (_, code) => {
+      blocks.push(`<pre>${esc(code.replace(/\n$/, ''))}</pre>`);
+      return `\x00BLK${blocks.length - 1}\x00`;
+    });
+    const inlines = [];
+    s = s.replace(/`([^`\n]+)`/g, (_, code) => {
+      inlines.push(`<code>${esc(code)}</code>`);
+      return `\x00INL${inlines.length - 1}\x00`;
+    });
+    s = esc(s);
+    // Auto-link http(s) URLs safely.
+    s = s.replace(/\b(https?:\/\/[^\s<>"'`]+)/gi, url => {
+      const clean = url.replace(/[.,!?;:)\]]+$/, '');
+      const trail = url.slice(clean.length);
+      return `<a href="${clean}" data-ext-url="${clean}">${clean}</a>${trail}`;
+    });
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
+    s = s.replace(/\x00INL(\d+)\x00/g, (_, i) => inlines[+i] || '');
+    s = s.replace(/\x00BLK(\d+)\x00/g, (_, i) => blocks[+i] || '');
+    return s;
+  }
+  function findKnownUserById(uid, fallback) {
+    if (!uid) return fallback || null;
+    if (SO.user?.id === uid) return { ...SO.user, status: SO.status, online: true };
+    const fr = SO.friends.find(f => f.user.id === uid);
+    if (fr) return fr.user;
+    const blk = SO.blocked.find(u => u.id === uid);
+    if (blk) return blk;
+    for (const dm of SO.dms) {
+      if (dm.peer?.id === uid) return dm.peer;
+      const m = (dm.members || []).find(x => x.id === uid);
+      if (m) return m;
+    }
+    const sm = (SO.squadDetail?.members || []).find(m => m.user.id === uid);
+    if (sm) return sm.user;
+    return fallback || null;
+  }
+
+  let activeEmojiPop = null;
+  function closeEmojiPop() {
+    if (activeEmojiPop) { activeEmojiPop.remove(); activeEmojiPop = null; }
+  }
+  document.addEventListener('pointerdown', e => {
+    if (activeEmojiPop && !e.target.closest('.emoji-pop')) closeEmojiPop();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && activeEmojiPop) { e.stopPropagation(); closeEmojiPop(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && SO.user && !e.altKey) {
+      e.preventDefault();
+      openQuickSwitcher();
+    }
+  });
+  function openEmojiPicker(anchor, onPick) {
+    closeEmojiPop();
+    const pop = h(`<div class="emoji-pop" role="dialog" aria-label="Emoji picker">
+      <div class="emoji-grid">${EMOJI_PICKER_LIST.map(em => `<button class="emoji-btn" type="button" data-em="${em}">${em}</button>`).join('')}</div>
+    </div>`);
+    document.body.appendChild(pop);
+    activeEmojiPop = pop;
+    const rect = anchor.getBoundingClientRect();
+    const pr = pop.getBoundingClientRect();
+    const left = clamp(rect.right - pr.width, 10, innerWidth - pr.width - 10);
+    const above = rect.top - pr.height - 8;
+    const top = above > 10 ? above : Math.min(rect.bottom + 8, innerHeight - pr.height - 10);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    pop.addEventListener('click', e => {
+      const btn = e.target.closest('[data-em]');
+      if (!btn) return;
+      const em = btn.dataset.em;
+      closeEmojiPop();
+      onPick(em);
+    });
+  }
 
   /* ============================================================
      Sidebar Dock: Unified Discord Voice Connected + User Profile Tray
@@ -144,7 +290,9 @@
     }
 
     const incomingFr = SO.friends.filter(f => f.status === 'pending_incoming').length;
-    const alertCount = incomingFr + SO.unread.size;
+    let unreadCount = 0;
+    for (const id of SO.unread) if (!isChannelMuted(id)) unreadCount++;
+    const alertCount = incomingFr + unreadCount;
     if (E.countSquads) {
       E.countSquads.textContent = alertCount ? String(alertCount) : (u && SO.squads.length ? String(SO.squads.length) : '');
       E.countSquads.classList.toggle('alert', alertCount > 0);
@@ -286,6 +434,8 @@
       SO.squadClips = [];
       SO.dms = [];
       SO.friends = [];
+      SO.blocked = [];
+      SO.revealedBlockedMsgs.clear();
       SO.messages.clear();
       SO.unread.clear();
       SO.initialDataLoaded = false;
@@ -618,14 +768,17 @@
   async function loadSocialData() {
     if (!SO.user) return;
     SO.initialDataLoaded = true;
-    const [sqRes, dmRes, frRes] = await Promise.allSettled([
+    syncMutedChannels();
+    const [sqRes, dmRes, frRes, blkRes] = await Promise.allSettled([
       call('listSquads'),
       call('listDms'),
       call('listFriends'),
+      call('listBlocked'),
     ]);
     if (sqRes.status === 'fulfilled') SO.squads = sqRes.value || [];
     if (dmRes.status === 'fulfilled') SO.dms = dmRes.value || [];
     if (frRes.status === 'fulfilled') SO.friends = frRes.value || [];
+    if (blkRes.status === 'fulfilled') SO.blocked = blkRes.value || [];
 
     if (!SO.activeSquadId || !SO.squads.some(s => s.id === SO.activeSquadId)) {
       SO.activeSquadId = SO.squads[0]?.id || null;
@@ -730,7 +883,7 @@
   function dmUnreadCount() {
     const dmIds = new Set(SO.dms.map(d => d.channel_id));
     let n = 0;
-    for (const id of SO.unread) if (dmIds.has(id)) n++;
+    for (const id of SO.unread) if (dmIds.has(id) && !isChannelMuted(id)) n++;
     return n;
   }
 
@@ -800,6 +953,42 @@
         renderSquadsView();
       }
     };
+
+    strip.oncontextmenu = e => {
+      const sqBtn = e.target.closest('[data-strip-sq]');
+      if (!sqBtn) return;
+      e.preventDefault();
+      const sq = SO.squads.find(s => s.id === sqBtn.dataset.stripSq);
+      if (!sq) return;
+      const isOwner = SO.user && sq.owner_id === SO.user.id;
+      openMenu([
+        {
+          label: 'Mark Server as Read', icon: 'check', run: () => {
+            if (SO.squadDetail?.squad?.id === sq.id) {
+              for (const c of SO.squadDetail.channels || []) SO.unread.delete(c.id);
+            }
+            renderAllSocial();
+            toast(`Marked ${sq.name} as read`, 'info');
+          },
+        },
+        { label: `Copy Invite Code (${sq.invite_code})`, icon: 'copy', run: () => call('copyText', { text: sq.invite_code }).then(() => toast('Invite code copied', 'success')) },
+        ...(isOwner ? [{ label: 'Server Settings…', icon: 'sliders', run: () => openServerSettingsModal(sq) }] : []),
+        '-',
+        {
+          label: 'Leave Server', icon: 'logout', danger: true, run: async () => {
+            if (!await confirmDialog({ title: `Leave “${sq.name}”?`, text: 'You can rejoin later with an invite code.', confirm: 'Leave', danger: true })) return;
+            try {
+              await call('leaveSquad', { squadId: sq.id });
+              SO.squads = SO.squads.filter(s => s.id !== sq.id);
+              if (SO.activeSquadId === sq.id) { SO.activeSquadId = null; SO.squadDetail = null; SO.space = 'home'; }
+              renderAllSocial();
+              toast(`Left ${sq.name}`, 'info');
+            } catch (err) { toast(err.message, 'error'); }
+          },
+        },
+        ...(isOwner ? [{ label: 'Delete Server', icon: 'trash', danger: true, run: () => deleteServerWithConfirm(sq) }] : []),
+      ], { at: { x: e.clientX, y: e.clientY } });
+    };
   }
 
   /* Column 2: Context Rail (Home OR Selected Server) */
@@ -810,9 +999,13 @@
 
     if (SO.space === 'home') {
       top.innerHTML = `
-        <span class="sq-rail-title">Home</span>
+        <button class="sq-find-btn" id="railFindBtn" title="Find or start a conversation (Ctrl+K)">
+          <span>Find or start a conversation</span>
+          <kbd>Ctrl+K</kbd>
+        </button>
         <button class="icon-btn sm" id="railNewDmBtn" title="New DM or Group Chat" aria-label="New DM or Group Chat">${icon('plus')}</button>
       `;
+      $('#railFindBtn', top).addEventListener('click', () => openQuickSwitcher());
       $('#railNewDmBtn', top).addEventListener('click', () => openNewDmOrGroupModal());
 
       const incomingFr = SO.friends.filter(f => f.status === 'pending_incoming').length;
@@ -821,26 +1014,29 @@
       const dmsHtml = SO.dms.length ? SO.dms.map(dm => {
         const active = SO.homeSection === 'dm' && SO.activeDm?.channel_id === dm.channel_id;
         const callParts = voiceParticipantsFor(dm.channel_id);
-        const unread = SO.unread.has(dm.channel_id);
+        const unread = !isChannelMuted(dm.channel_id) && SO.unread.has(dm.channel_id);
+        const muted = isChannelMuted(dm.channel_id);
         const title = dmTitle(dm);
         const sub = callParts.length
           ? `In voice · ${callParts.length}`
           : dm.is_group
             ? `${dm.members?.length || 2} members`
-            : (dm.last_message || (dm.peer?.online ? 'Online' : 'Offline'));
-        return `<button class="sq-item dm-row${active ? ' active' : ''}" data-pick-dm="${esc(dm.channel_id)}">
+            : (dm.last_message || statusLabel(userStatus(dm.peer)));
+        return `<div class="sq-item dm-row${active ? ' active' : ''}${muted ? ' muted-ch' : ''}" role="button" tabindex="0" data-pick-dm="${esc(dm.channel_id)}">
           <span class="dm-av-wrap${dm.is_group ? ' grp' : ''}">
             <span class="acct-av" style="${dm.is_group ? '' : `background:${avatarColor(dm.peer?.avatar_color)}`}">
               ${dm.is_group ? icon('users') : avatarInner(title, dm.peer?.avatar_url)}
             </span>
-            ${!dm.is_group ? `<span class="dm-av-dot${dm.peer?.online ? ' on' : ''}"></span>` : ''}
+            ${!dm.is_group ? `<span class="dm-av-dot${statusDotClass(dm.peer)}"></span>` : ''}
           </span>
           <span class="sq-item-meta">
             <span class="sq-item-name">${esc(title)}</span>
             <span class="sq-item-sub${callParts.length ? ' call' : ''}">${esc(sub)}</span>
           </span>
+          ${muted ? icon('bellOff', 'sq-muted-ico') : ''}
           ${unread ? '<span class="sq-unread-dot"></span>' : ''}
-        </button>`;
+          ${!dm.is_group ? `<button class="dm-close" type="button" data-close-dm="${esc(dm.channel_id)}" title="Close DM" aria-label="Close DM with ${esc(title)}">${icon('x')}</button>` : ''}
+        </div>`;
       }).join('') : '<div class="sq-empty-note">Start a DM or create a Group Chat with friends.</div>';
 
       rail.innerHTML = `
@@ -905,9 +1101,11 @@
 
     const textHtml = textChs.length ? textChs.map(c => {
       const active = SO.section === 'channel' && SO.activeChannelId === c.id;
-      const unread = SO.unread.has(c.id);
-      return `<button class="sq-item${active ? ' active' : ''}" data-pick-ch="${esc(c.id)}" data-ch-name="${esc(c.name)}">
+      const muted = isChannelMuted(c.id);
+      const unread = !muted && SO.unread.has(c.id);
+      return `<button class="sq-item${active ? ' active' : ''}${muted ? ' muted-ch' : ''}" data-pick-ch="${esc(c.id)}" data-ch-name="${esc(c.name)}">
         ${icon('hash')}<span class="sq-item-name">${esc(c.name)}</span>
+        ${muted ? icon('bellOff', 'sq-muted-ico') : ''}
         ${unread ? '<span class="sq-unread-dot"></span>' : ''}
       </button>`;
     }).join('') : '<div class="sq-empty-note">No text channels</div>';
@@ -963,16 +1161,31 @@
           try {
             await call('leaveSquad', { squadId: sq.id });
             SO.activeSquadId = null;
+            SO.space = 'home';
             await loadSocialData();
             toast(`Left ${sq.name}`, 'info');
           } catch (err) { toast(err.message, 'error'); }
         },
       },
+      ...(isOwner ? [{ label: 'Delete Server', icon: 'trash', danger: true, run: () => deleteServerWithConfirm(sq) }] : []),
     ], { anchor });
   }
 
   function bindRailEvents(rail) {
+    rail.onkeydown = e => {
+      if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[data-pick-dm]')) {
+        e.preventDefault();
+        e.target.click();
+      }
+    };
     rail.onclick = e => {
+      const closeBtn = e.target.closest('[data-close-dm]');
+      if (closeBtn) {
+        e.stopPropagation();
+        const dm = SO.dms.find(x => x.channel_id === closeBtn.dataset.closeDm);
+        if (dm) closeDmConversation(dm);
+        return;
+      }
       const peerBtn = e.target.closest('[data-vc-peer]');
       if (peerBtn) {
         const parts = voiceParticipantsFor(peerBtn.dataset.vcCh);
@@ -1007,6 +1220,9 @@
         SO.activeDm = dm;
         SO.activeChannelId = dm.channel_id;
         SO.replyTo = SO.editingMsg = null;
+        SO.chatSearch = '';
+        SO.chatSearchResults = null;
+        SO.showPins = false;
         SO.unread.delete(dm.channel_id);
         renderAllSocial();
         loadChannelMessages(dm.channel_id);
@@ -1027,6 +1243,9 @@
         SO.section = 'channel';
         SO.activeChannelId = chBtn.dataset.pickCh;
         SO.replyTo = SO.editingMsg = null;
+        SO.chatSearch = '';
+        SO.chatSearchResults = null;
+        SO.showPins = false;
         SO.unread.delete(SO.activeChannelId);
         renderAllSocial();
         loadChannelMessages(SO.activeChannelId);
@@ -1061,6 +1280,8 @@
         const dm = SO.dms.find(x => x.channel_id === dmBtn.dataset.pickDm);
         if (!dm) return;
         const inCall = SO.voice.connected && SO.voice.channelId === dm.channel_id;
+        const muted = isChannelMuted(dm.channel_id);
+        const peerBlocked = !dm.is_group && dm.peer && isBlocked(dm.peer.id);
         const items = [
           {
             label: inCall ? 'Leave Call' : 'Start / Join Voice Call',
@@ -1070,6 +1291,12 @@
               else call('joinVoice', { channelId: dm.channel_id, label: dm.is_group ? dmTitle(dm) : `DM · ${dmTitle(dm)}` }).then(applyVoiceState).catch(err => toast(err.message, 'error'));
             },
           },
+          ...(!dm.is_group && dm.peer ? [
+            { label: 'View Profile', icon: 'user', run: () => openUserProfileModal(dm.peer) },
+            { label: `Copy @${dm.peer.username}`, icon: 'copy', run: () => call('copyText', { text: dm.peer.username }).then(() => toast('Username copied', 'success')) },
+          ] : []),
+          ...(SO.unread.has(dm.channel_id) ? [{ label: 'Mark as Read', icon: 'check', run: () => { SO.unread.delete(dm.channel_id); renderAllSocial(); } }] : []),
+          { label: muted ? 'Unmute Notifications' : 'Mute Notifications', icon: 'bellOff', run: () => toggleChannelMute(dm.channel_id, dmTitle(dm)) },
         ];
         if (dm.is_group) {
           items.push(
@@ -1078,6 +1305,17 @@
             { label: 'Add Friend to Group…', icon: 'userPlus', run: () => openAddGroupMemberModal(dm) },
             '-',
             { label: 'Leave Group', icon: 'logout', danger: true, run: () => leaveGroup(dm) },
+          );
+        } else {
+          items.push(
+            '-',
+            { label: 'Close DM', icon: 'x', run: () => closeDmConversation(dm) },
+            ...(dm.peer ? [{
+              label: peerBlocked ? `Unblock @${dm.peer.username}` : `Block @${dm.peer.username}`,
+              icon: 'ban',
+              danger: !peerBlocked,
+              run: () => peerBlocked ? unblockUserById(dm.peer.id, dm.peer.username) : blockUserWithConfirm(dm.peer),
+            }] : []),
           );
         }
         openMenu(items, { at: { x: e.clientX, y: e.clientY } });
@@ -1088,7 +1326,11 @@
         e.preventDefault();
         const chId = chBtn.dataset.pickCh || chBtn.dataset.joinVc;
         const chName = chBtn.dataset.chName || chBtn.dataset.vcName || 'channel';
+        const isText = !!chBtn.dataset.pickCh;
+        const muted = isChannelMuted(chId);
         openMenu([
+          ...(isText && SO.unread.has(chId) ? [{ label: 'Mark as Read', icon: 'check', run: () => { SO.unread.delete(chId); renderAllSocial(); } }] : []),
+          ...(isText ? [{ label: muted ? 'Unmute Channel' : 'Mute Channel', icon: 'bellOff', run: () => toggleChannelMute(chId, `#${chName}`) }, '-'] : []),
           { label: 'Rename Channel…', icon: 'pencil', run: () => openRenameChannelModal(chId, chName) },
           {
             label: 'Delete Channel', icon: 'trash', danger: true, run: async () => {
@@ -1162,7 +1404,9 @@
       ${SO.searchUsers.map(u => {
         const existing = SO.friends.find(f => f.user.id === u.id);
         let actionHtml = `<button class="btn btn-primary" data-fr-add="${esc(u.username)}">${icon('userPlus')}Add friend</button>`;
-        if (existing?.status === 'accepted') {
+        if (isBlocked(u.id)) {
+          actionHtml = `<button class="btn" data-fr-unblock="${esc(u.id)}" data-fr-uname="${esc(u.username)}">${icon('ban')}Unblock</button>`;
+        } else if (existing?.status === 'accepted') {
           actionHtml = `<button class="btn" data-fr-dm="${esc(u.username)}">${icon('chat')}Message</button><button class="btn" data-fr-call="${esc(u.username)}">${icon('phone')}Call</button>`;
         } else if (existing?.status === 'pending_incoming') {
           actionHtml = `<button class="btn btn-success" data-fr-accept="${esc(u.id)}">${icon('check')}Accept</button>`;
@@ -1184,6 +1428,7 @@
     const incoming = SO.friends.filter(f => f.status === 'pending_incoming');
     const outgoing = SO.friends.filter(f => f.status === 'pending_outgoing');
     const pendingTotal = incoming.length + outgoing.length;
+    const blocked = SO.blocked || [];
 
     let bodyHtml = '';
     if (SO.friendsTab === 'add') {
@@ -1198,6 +1443,25 @@
         </div>
         <div id="frSearchResults">${renderFriendSearchResultsHtml(SO.friendSearchText, false)}</div>
       `;
+    } else if (SO.friendsTab === 'blocked') {
+      if (blocked.length) {
+        bodyHtml = `<section class="set-group"><h2>Blocked — ${blocked.length}</h2><div class="set-card">
+          ${blocked.map(u => `
+            <div class="friend-row">
+              <span class="acct-av" style="background:${avatarColor(u.avatar_color)}">${avatarInner(u.display_name || u.username, u.avatar_url)}</span>
+              <div class="friend-info">
+                <b>${esc(u.display_name || u.username)}</b>
+                <span>@${esc(u.username)} · Blocked</span>
+              </div>
+              <div class="friend-actions">
+                <button class="btn" data-fr-unblock="${esc(u.id)}" data-fr-uname="${esc(u.username)}">${icon('ban')}Unblock</button>
+              </div>
+            </div>
+          `).join('')}
+        </div></section>`;
+      } else {
+        bodyHtml = `<div class="empty"><div class="empty-mark">${icon('ban')}</div><h2>No blocked users</h2><p>Users you block can’t message you, ring you, or send friend requests.</p></div>`;
+      }
     } else if (SO.friendsTab === 'pending') {
       if (incoming.length) {
         bodyHtml += `<section class="set-group"><h2>Incoming requests — ${incoming.length}</h2><div class="set-card">
@@ -1233,13 +1497,13 @@
         bodyHtml = `<section class="set-group"><h2>${SO.friendsTab === 'online' ? 'Online' : 'All Friends'} — ${list.length}</h2><div class="set-card">
           ${list.map(f => `
             <div class="friend-row">
-              <span class="dm-av-wrap">
+              <button type="button" class="dm-av-wrap" data-fr-prof="${esc(f.user.id)}" title="View profile" style="padding:0">
                 <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${avatarInner(f.user.display_name || f.user.username, f.user.avatar_url)}</span>
-                <span class="dm-av-dot${f.user.online ? ' on' : ''}"></span>
-              </span>
-              <div class="friend-info">
+                <span class="dm-av-dot${statusDotClass(f.user)}"></span>
+              </button>
+              <div class="friend-info" data-fr-prof="${esc(f.user.id)}" style="cursor:pointer">
                 <b>${esc(f.user.display_name || f.user.username)}</b>
-                <span>@${esc(f.user.username)} · ${f.user.online ? 'Online' : 'Offline'}</span>
+                <span>@${esc(f.user.username)} · ${esc(statusLabel(userStatus(f.user)))}</span>
               </div>
               <div class="friend-actions">
                 <button class="btn" data-fr-dm="${esc(f.user.username)}">${icon('chat')}Message</button>
@@ -1266,6 +1530,7 @@
           <button class="fr-tab${SO.friendsTab === 'online' ? ' active' : ''}" data-fr-tab="online">Online${online.length ? ` (${online.length})` : ''}</button>
           <button class="fr-tab${SO.friendsTab === 'all' ? ' active' : ''}" data-fr-tab="all">All${accepted.length ? ` (${accepted.length})` : ''}</button>
           <button class="fr-tab${SO.friendsTab === 'pending' ? ' active' : ''}" data-fr-tab="pending">Pending${incoming.length ? ` <span class="sq-item-pill">${incoming.length}</span>` : pendingTotal ? ` (${pendingTotal})` : ''}</button>
+          <button class="fr-tab${SO.friendsTab === 'blocked' ? ' active' : ''}" data-fr-tab="blocked">Blocked${blocked.length ? ` (${blocked.length})` : ''}</button>
           <button class="fr-tab add${SO.friendsTab === 'add' ? ' active' : ''}" data-fr-tab="add">${icon('userPlus')}Add Friend</button>
         </div>
         <span style="flex:1"></span>
@@ -1369,6 +1634,14 @@
         } catch (err) { toast(err.message, 'error'); }
         return;
       }
+      const profBtn = e.target.closest('[data-fr-prof]');
+      if (profBtn) {
+        const u = findKnownUserById(profBtn.dataset.frProf);
+        if (u) openUserProfileModal(u);
+        return;
+      }
+      const unblkBtn = e.target.closest('[data-fr-unblock]');
+      if (unblkBtn) return unblockUserById(unblkBtn.dataset.frUnblock, unblkBtn.dataset.frUname);
       const dmBtn = e.target.closest('[data-fr-dm]');
       if (dmBtn) return openDmByUsername(dmBtn.dataset.frDm, false);
       const callBtn = e.target.closest('[data-fr-call]');
@@ -1376,8 +1649,11 @@
       const moreBtn = e.target.closest('[data-fr-more]');
       if (moreBtn) {
         const uid = moreBtn.dataset.frMore, uname = moreBtn.dataset.frUname;
+        const u = findKnownUserById(uid, { id: uid, username: uname, display_name: uname });
         openMenu([
+          { label: 'View Profile', icon: 'user', run: () => u && openUserProfileModal(u) },
           { label: 'Start Group Chat with friend…', icon: 'users', run: () => openNewDmOrGroupModal([uname]) },
+          { label: `Copy @${uname}`, icon: 'copy', run: () => call('copyText', { text: uname }).then(() => toast('Username copied', 'success')) },
           '-',
           {
             label: 'Remove Friend', icon: 'trash', danger: true, run: async () => {
@@ -1389,6 +1665,7 @@
               } catch (err) { toast(err.message, 'error'); }
             },
           },
+          { label: `Block @${uname}`, icon: 'ban', danger: true, run: () => u && blockUserWithConfirm(u) },
         ], { anchor: moreBtn, align: 'right' });
       }
     });
@@ -1607,15 +1884,16 @@
     const rosterUsers = isGroup
       ? (dm.members || []).map(u => ({ user: u, role: 'member' }))
       : (!isDm && SO.squadDetail?.members ? SO.squadDetail.members : []);
-    const showRoster = SO.showMembers && rosterUsers.length > 0 && (!isDm || isGroup);
+    const showSidePanel = SO.showPins || SO.chatSearchResults !== null;
+    const showRoster = !showSidePanel && SO.showMembers && rosterUsers.length > 0 && (!isDm || isGroup);
     const onlineRoster = rosterUsers.filter(m => m.user.online);
     const offlineRoster = rosterUsers.filter(m => !m.user.online);
 
     const renderRosterRow = (m, off) => `
-      <button class="sq-member-row${off ? ' off' : ''}" data-roster-user="${esc(m.user.username)}" data-roster-id="${esc(m.user.id)}">
+      <button class="sq-member-row${off ? ' off' : ''}" data-roster-user="${esc(m.user.username)}" data-roster-id="${esc(m.user.id)}" data-roster-role="${esc(m.role || 'member')}">
         <span class="dm-av-wrap" style="width:25px;height:25px">
           <span class="acct-av" style="background:${avatarColor(m.user.avatar_color)}">${avatarInner(m.user.display_name || m.user.username, m.user.avatar_url)}</span>
-          <span class="dm-av-dot${m.user.online ? ' on' : ''}"></span>
+          <span class="dm-av-dot${statusDotClass(m.user)}"></span>
         </span>
         <span class="sq-item-name">${esc(m.user.display_name || m.user.username)}</span>
         ${m.role === 'owner' ? `<span class="sq-role owner" title="Server Owner">Owner</span>` : ''}
@@ -1626,6 +1904,55 @@
         ${onlineRoster.length ? `<div class="sq-members-head">Online — ${onlineRoster.length}</div>${onlineRoster.map(m => renderRosterRow(m, false)).join('')}` : ''}
         ${offlineRoster.length ? `<div class="sq-members-head">Offline — ${offlineRoster.length}</div>${offlineRoster.map(m => renderRosterRow(m, true)).join('')}` : ''}
       </aside>` : '';
+
+    const pinnedMsgs = msgs.filter(m => m.pinned);
+    const pinnedCount = pinnedMsgs.length;
+    let sidePanelHtml = '';
+    if (SO.showPins) {
+      sidePanelHtml = `<aside class="chat-side-panel">
+        <div class="chat-side-head">
+          <span>${icon('pin')} Pinned Messages (${pinnedCount})</span>
+          <button class="icon-btn sm" id="sidePanelClose" title="Close">${icon('x')}</button>
+        </div>
+        <div class="chat-side-list">
+          ${pinnedCount ? pinnedMsgs.slice().reverse().map(pm => `
+            <div class="chat-side-card">
+              <div class="chat-side-card-head">
+                <b>${esc(pm.author_name)}</b>
+                <span>${esc(fmtDate(pm.created_at))}</span>
+              </div>
+              <div class="chat-side-card-body">${formatMessageContent(pm.content) || (pm.clip ? esc(pm.clip.title) : pm.attachment ? esc(pm.attachment.filename) : '')}</div>
+              <div class="chat-side-card-acts">
+                <button class="btn btn-ghost" data-jump-mid="${esc(pm.id)}" style="height:24px;padding:0 8px;font-size:11.5px">Jump</button>
+                <button class="btn btn-ghost" data-unpin-mid="${esc(pm.id)}" style="height:24px;padding:0 8px;font-size:11.5px">Unpin</button>
+              </div>
+            </div>
+          `).join('') : '<div class="sq-empty-note" style="padding:18px 8px;text-align:center">No pinned messages in this channel yet. Hover any message and click Pin.</div>'}
+        </div>
+      </aside>`;
+    } else if (SO.chatSearchResults !== null) {
+      const sres = SO.chatSearchResults;
+      sidePanelHtml = `<aside class="chat-side-panel">
+        <div class="chat-side-head">
+          <span>Search results (${sres.length})</span>
+          <button class="icon-btn sm" id="sidePanelClose" title="Close">${icon('x')}</button>
+        </div>
+        <div class="chat-side-list">
+          ${sres.length ? sres.slice().reverse().map(sm => `
+            <div class="chat-side-card">
+              <div class="chat-side-card-head">
+                <b>${esc(sm.author_name)}</b>
+                <span>${esc(fmtDate(sm.created_at))}</span>
+              </div>
+              <div class="chat-side-card-body">${formatMessageContent(sm.content)}</div>
+              <div class="chat-side-card-acts">
+                <button class="btn btn-ghost" data-jump-mid="${esc(sm.id)}" style="height:24px;padding:0 8px;font-size:11.5px">Jump</button>
+              </div>
+            </div>
+          `).join('') : `<div class="sq-empty-note" style="padding:18px 8px;text-align:center">No messages matching “${esc(SO.chatSearch)}”.</div>`}
+        </div>
+      </aside>`;
+    }
 
     // Reply or Edit Context Strip above composer
     let ctxBarHtml = '';
@@ -1639,6 +1966,9 @@
 
     const prevInput = $('#chatInput', stage)?.value || '';
     const wasFocused = document.activeElement?.id === 'chatInput';
+    const wasSearchFocused = document.activeElement?.id === 'chatSearchIn';
+
+    const dmPeerBlocked = isDm && !isGroup && dm?.peer && isBlocked(dm.peer.id);
 
     const topLead = isGroup
       ? icon('users')
@@ -1646,22 +1976,55 @@
         ? `<span class="top-av" style="background:${avatarColor(dm.peer.avatar_color)}">${avatarInner(dm.peer.display_name || dm.peer.username, dm.peer.avatar_url)}</span>`
         : icon('hash');
 
+    const feedHtml = msgs.length
+      ? msgs.map((m, i) => {
+          const prev = msgs[i - 1];
+          const daySep = (!prev || !sameDay(prev.created_at, m.created_at))
+            ? `<div class="chat-day-sep">${esc(formatDayDivider(m.created_at))}</div>`
+            : '';
+          return daySep + buildMessageHtml(m, prev);
+        }).join('') + callSysHtml
+      : (callSysHtml || `<div class="empty">
+          <div class="empty-mark">${icon(isGroup ? 'users' : isDm ? 'chat' : 'hash')}</div>
+          <h2>Start of ${isDm ? esc(title) : '#' + esc(title)}</h2>
+          <p>Send a message, paste an image with Ctrl+V, or drag &amp; drop a file.</p>
+        </div>`);
+
     stage.innerHTML = `
       <header class="topbar">
         <h1 class="page-title">
-          ${topLead}
-          <span>${esc(title)}</span>
-          ${isGroup ? `<span class="page-count">${dm.members?.length || 2} members</span>`
-            : isDm && dm?.peer ? `<span class="page-count">@${esc(dm.peer.username)}</span>` : ''}
+          ${isDm && !isGroup && dm?.peer ? `
+            <button type="button" class="chat-title-btn" id="dmPeerProfBtn" title="View profile">
+              ${topLead}
+              <span>${esc(title)}</span>
+              <span class="page-count">@${esc(dm.peer.username)}</span>
+            </button>
+          ` : `
+            ${topLead}
+            <span>${esc(title)}</span>
+            ${isGroup ? `<span class="page-count">${dm.members?.length || 2} members</span>` : ''}
+          `}
         </h1>
+        <button class="icon-btn pin-badge${SO.showPins ? ' active' : ''}" id="chatPinsBtn" title="Pinned messages" aria-label="Pinned messages">
+          ${icon('pin')}
+          ${pinnedCount ? `<span class="pin-badge-cnt">${pinnedCount}</span>` : ''}
+        </button>
+        <div class="chat-search-box">
+          ${icon('search')}
+          <input id="chatSearchIn" type="text" value="${esc(SO.chatSearch)}" placeholder="Search ${isDm ? esc(title) : '#' + esc(title)}" spellcheck="false" autocomplete="off">
+          ${SO.chatSearch ? `<button type="button" class="chat-search-clr" id="chatSearchClr" aria-label="Clear search">${icon('x')}</button>` : ''}
+        </div>
         ${isGroup ? `
           <button class="icon-btn" id="grpAddBtn" title="Add friend to group">${icon('userPlus')}</button>
           <button class="icon-btn" id="grpRenameBtn" title="Rename group">${icon('pencil')}</button>
         ` : ''}
-        ${isDm && !callActive ? `
+        ${isDm && !callActive && !dmPeerBlocked ? `
           <button class="btn btn-primary" id="dmCallBtn">
             ${icon('phone')}Voice Call
           </button>
+        ` : ''}
+        ${isDm && !isGroup && dm?.peer ? `
+          <button class="icon-btn" id="dmMoreBtn" title="DM options" aria-label="DM options">${icon('more')}</button>
         ` : ''}
         ${(!isDm || isGroup) ? `
           <button class="btn btn-ghost${SO.showMembers ? ' open' : ''}" id="chatMembersBtn">${icon('users')}${rosterUsers.length}</button>
@@ -1669,36 +2032,136 @@
       </header>
       ${callStageHtml}
       <div class="sq-stage-body">
-        <div class="chat-wrap">
-          <div class="chat-feed" id="chatFeed">
-            ${msgs.length ? msgs.map((m, i) => buildMessageHtml(m, msgs[i - 1])).join('') + callSysHtml
-              : (callSysHtml || `<div class="empty">
-                  <div class="empty-mark">${icon(isGroup ? 'users' : isDm ? 'chat' : 'hash')}</div>
-                  <h2>Start of ${isDm ? esc(title) : '#' + esc(title)}</h2>
-                  <p>Send a message, paste an image with Ctrl+V, or share a clip.</p>
-                </div>`)}
-          </div>
+        <div class="chat-wrap" id="chatWrap">
+          <div class="chat-feed" id="chatFeed">${feedHtml}</div>
           ${typingText ? `<div class="chat-typing" id="chatTyping">${esc(typingText)}</div>` : '<div class="chat-typing" id="chatTyping" hidden></div>'}
           ${ctxBarHtml}
-          <form class="chat-composer" id="chatForm">
-            <button class="icon-btn" type="button" id="chatAttachBtn" title="Attach file">${icon('paperclip')}</button>
-            ${!isDm && SO.squadClips.length ? `<button class="icon-btn" type="button" id="chatShareClipBtn" title="Share a Squad clip">${icon('film')}</button>` : ''}
-            <input class="field" id="chatInput" type="text" placeholder="${SO.editingMsg ? 'Edit message…' : `Message ${isDm ? esc(title) : '#' + esc(title)} (Ctrl+V to paste images)`}" autocomplete="off">
-            <button class="btn btn-primary" type="submit">${icon(SO.editingMsg ? 'check' : 'send')}${SO.editingMsg ? 'Save' : 'Send'}</button>
-          </form>
+          ${dmPeerBlocked ? `
+            <div class="chat-blocked-bar">
+              <span>You blocked <b>@${esc(dm.peer.username)}</b>. Unblock them to send messages or call.</span>
+              <button class="btn" id="dmUnblockBtn">${icon('ban')}Unblock</button>
+            </div>
+          ` : `
+            <form class="chat-composer" id="chatForm">
+              <button class="icon-btn" type="button" id="chatAttachBtn" title="Attach file">${icon('paperclip')}</button>
+              ${!isDm && SO.squadClips.length ? `<button class="icon-btn" type="button" id="chatShareClipBtn" title="Share a Squad clip">${icon('film')}</button>` : ''}
+              <textarea class="field chat-textarea" id="chatInput" rows="1" placeholder="${SO.editingMsg ? 'Edit message…' : `Message ${isDm ? esc(title) : '#' + esc(title)}`}" autocomplete="off"></textarea>
+              <button class="icon-btn" type="button" id="chatEmojiBtn" title="Insert emoji" aria-label="Insert emoji">${icon('smile')}</button>
+              <button class="btn btn-primary" type="submit">${icon(SO.editingMsg ? 'check' : 'send')}${SO.editingMsg ? 'Save' : 'Send'}</button>
+            </form>
+          `}
         </div>
-        ${membersHtml}
+        ${sidePanelHtml || membersHtml}
       </div>
     `;
 
     const input = $('#chatInput', stage);
+    const autoSizeInput = () => {
+      if (!input) return;
+      input.style.height = '38px';
+      const next = clamp(input.scrollHeight, 38, 128);
+      input.style.height = `${next}px`;
+      input.style.overflowY = input.scrollHeight > 128 ? 'auto' : 'hidden';
+    };
     if (input) {
       input.value = SO.editingMsg ? SO.editingMsg.content : prevInput;
+      autoSizeInput();
       if (wasFocused || SO.editingMsg || SO.replyTo) input.focus();
+    }
+    const searchIn = $('#chatSearchIn', stage);
+    if (wasSearchFocused && searchIn) {
+      searchIn.focus();
+      searchIn.setSelectionRange(searchIn.value.length, searchIn.value.length);
     }
 
     const feed = $('#chatFeed', stage);
     if (scrollBottom && feed) feed.scrollTop = feed.scrollHeight;
+
+    // Topbar: Profile, Pins, Search, DM More
+    $('#dmPeerProfBtn', stage)?.addEventListener('click', () => { if (dm?.peer) openUserProfileModal(dm.peer); });
+    $('#dmUnblockBtn', stage)?.addEventListener('click', () => { if (dm?.peer) unblockUserById(dm.peer.id, dm.peer.username); });
+    $('#dmMoreBtn', stage)?.addEventListener('click', e => {
+      if (!dm?.peer) return;
+      const muted = isChannelMuted(chId);
+      const blocked = isBlocked(dm.peer.id);
+      openMenu([
+        { label: 'View Profile', icon: 'user', run: () => openUserProfileModal(dm.peer) },
+        { label: `Copy @${dm.peer.username}`, icon: 'copy', run: () => call('copyText', { text: dm.peer.username }).then(() => toast('Username copied', 'success')) },
+        { label: muted ? 'Unmute Notifications' : 'Mute Notifications', icon: 'bellOff', run: () => toggleChannelMute(chId, title) },
+        '-',
+        { label: 'Close DM', icon: 'x', run: () => closeDmConversation(dm) },
+        { label: blocked ? `Unblock @${dm.peer.username}` : `Block @${dm.peer.username}`, icon: 'ban', danger: !blocked, run: () => blocked ? unblockUserById(dm.peer.id, dm.peer.username) : blockUserWithConfirm(dm.peer) },
+      ], { anchor: e.currentTarget, align: 'right' });
+    });
+    $('#chatPinsBtn', stage)?.addEventListener('click', () => {
+      SO.showPins = !SO.showPins;
+      if (SO.showPins) SO.chatSearchResults = null;
+      renderChatStage(stage, false, isDm);
+    });
+    $('#sidePanelClose', stage)?.addEventListener('click', () => {
+      SO.showPins = false;
+      SO.chatSearch = '';
+      SO.chatSearchResults = null;
+      renderChatStage(stage, false, isDm);
+    });
+    const runChatSearch = async q => {
+      const trimmed = q.trim();
+      if (!trimmed) {
+        SO.chatSearchResults = null;
+        renderChatStage(stage, false, isDm);
+        return;
+      }
+      SO.showPins = false;
+      try {
+        const res = await call('listMessages', { channelId: chId, q: trimmed, limit: 40 });
+        if (SO.chatSearch.trim() !== trimmed) return;
+        SO.chatSearchResults = res || [];
+        renderChatStage(stage, false, isDm);
+      } catch (err) { toast(err.message, 'error'); }
+    };
+    searchIn?.addEventListener('input', () => {
+      SO.chatSearch = searchIn.value;
+      clearTimeout(SO.chatSearchTimer);
+      if (!SO.chatSearch.trim()) {
+        SO.chatSearchResults = null;
+        renderChatStage(stage, false, isDm);
+        return;
+      }
+      SO.chatSearchTimer = setTimeout(() => runChatSearch(SO.chatSearch), 240);
+    });
+    searchIn?.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); clearTimeout(SO.chatSearchTimer); runChatSearch(searchIn.value); }
+      else if (e.key === 'Escape') { SO.chatSearch = ''; SO.chatSearchResults = null; renderChatStage(stage, false, isDm); }
+    });
+    $('#chatSearchClr', stage)?.addEventListener('click', () => {
+      SO.chatSearch = '';
+      SO.chatSearchResults = null;
+      renderChatStage(stage, false, isDm);
+    });
+    for (const jbtn of $$('[data-jump-mid]', stage)) {
+      jbtn.addEventListener('click', () => {
+        const el = $(`[data-mid="${CSS.escape(jbtn.dataset.jumpMid)}"]`, stage);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.classList.remove('flash');
+          void el.offsetWidth;
+          el.classList.add('flash');
+          setTimeout(() => el.classList.remove('flash'), 1200);
+        } else {
+          toast('Message is older than the currently loaded messages', 'info');
+        }
+      });
+    }
+    for (const ubtn of $$('[data-unpin-mid]', stage)) {
+      ubtn.addEventListener('click', async () => {
+        try {
+          const updated = await call('togglePinMessage', { messageId: ubtn.dataset.unpinMid });
+          replaceMessage(updated);
+          renderChatStage(stage, false, isDm);
+          toast('Unpinned message', 'info');
+        } catch (err) { toast(err.message, 'error'); }
+      });
+    }
 
     // Topbar & Call Stage handlers
     const toggleCall = () => {
@@ -1739,7 +2202,7 @@
       const mode = SO.voice.transport || 'UDP';
       openMenu([
         { label: ms > 0 ? `Latency: ${ms} ms (${mode})` : `Connected (${mode})`, icon: 'wifi', disabled: true, run: () => {} },
-        { label: 'Codec: 48 kbps Opus VoIP · AGC Active', icon: 'vol', disabled: true, run: () => {} },
+        { label: 'Codec: 48 kbps Opus VoIP · AEC3 + AGC', icon: 'vol', disabled: true, run: () => {} },
         '-',
         { label: 'Voice & Audio Settings…', icon: 'sliders', run: () => navigateTo('settings') },
       ], { anchor: e.currentTarget });
@@ -1756,7 +2219,12 @@
     });
     $('#grpAddBtn', stage)?.addEventListener('click', () => openAddGroupMemberModal(dm));
     $('#grpRenameBtn', stage)?.addEventListener('click', () => openRenameGroupModal(dm));
-    $('#chatMembersBtn', stage)?.addEventListener('click', () => { SO.showMembers = !SO.showMembers; renderChatStage(stage, false, isDm); });
+    $('#chatMembersBtn', stage)?.addEventListener('click', () => {
+      SO.showPins = false;
+      SO.chatSearchResults = null;
+      SO.showMembers = !SO.showMembers;
+      renderChatStage(stage, false, isDm);
+    });
     $('#chatCtxCancel', stage)?.addEventListener('click', () => { SO.replyTo = SO.editingMsg = null; renderChatStage(stage, false, isDm); });
 
     for (const pbtn of $$('[data-call-peer]', stage)) {
@@ -1766,20 +2234,31 @@
       });
     }
 
-    // Members roster click -> Message / Call
+    // Members roster click -> Profile / Message / Call / Block / Kick
+    const mySquadOwner = !isDm && SO.user && SO.squadDetail?.squad?.owner_id === SO.user.id;
+    const openRosterMenu = (rrow, at) => {
+      const uname = rrow.dataset.rosterUser, uid = rrow.dataset.rosterId, role = rrow.dataset.rosterRole;
+      if (!uname || uid === SO.user?.id) return;
+      const u = findKnownUserById(uid, { id: uid, username: uname, display_name: uname });
+      const blocked = isBlocked(uid);
+      const canKick = mySquadOwner && role !== 'owner' && SO.activeSquadId;
+      openMenu([
+        { label: 'View Profile', icon: 'user', run: () => u && openUserProfileModal(u, { squadId: !isDm ? SO.activeSquadId : null, canKick }) },
+        { label: `Message @${uname}`, icon: 'chat', run: () => openDmByUsername(uname, false) },
+        { label: `Voice Call @${uname}`, icon: 'phone', run: () => openDmByUsername(uname, true) },
+        { label: 'Start Group Chat…', icon: 'users', run: () => openNewDmOrGroupModal([uname]) },
+        { label: `Copy @${uname}`, icon: 'copy', run: () => call('copyText', { text: uname }).then(() => toast('Username copied', 'success')) },
+        '-',
+        { label: blocked ? `Unblock @${uname}` : `Block @${uname}`, icon: 'ban', danger: !blocked, run: () => blocked ? unblockUserById(uid, uname) : blockUserWithConfirm(u) },
+        ...(canKick ? [{ label: `Kick @${uname} from Server`, icon: 'logout', danger: true, run: () => kickMemberWithConfirm(SO.activeSquadId, u) }] : []),
+      ], at ? { at } : { anchor: rrow, align: 'right' });
+    };
     for (const rrow of $$('[data-roster-user]', stage)) {
-      rrow.addEventListener('click', () => {
-        const uname = rrow.dataset.rosterUser, uid = rrow.dataset.rosterId;
-        if (!uname || uid === SO.user?.id) return;
-        openMenu([
-          { label: `Message @${uname}`, icon: 'chat', run: () => openDmByUsername(uname, false) },
-          { label: `Voice Call @${uname}`, icon: 'phone', run: () => openDmByUsername(uname, true) },
-          { label: 'Start Group Chat…', icon: 'users', run: () => openNewDmOrGroupModal([uname]) },
-        ], { anchor: rrow, align: 'right' });
-      });
+      rrow.addEventListener('click', () => openRosterMenu(rrow, null));
+      rrow.addEventListener('contextmenu', e => { e.preventDefault(); openRosterMenu(rrow, { x: e.clientX, y: e.clientY }); });
     }
 
-    // Composer: Attach, Share Clip, Typing, Paste Image, Submit
+    // Composer: Attach, Drag & Drop, Share Clip, Emoji Picker, Typing, Paste Image, ArrowUp Edit, Submit
     $('#chatAttachBtn', stage)?.addEventListener('click', async () => {
       try {
         const msg = await call('attachFileToChannel', { channelId: chId, replyToId: SO.replyTo?.id });
@@ -1798,8 +2277,60 @@
         },
       })), { anchor: $('#chatShareClipBtn', stage) });
     });
+    $('#chatEmojiBtn', stage)?.addEventListener('click', e => {
+      openEmojiPicker(e.currentTarget, em => {
+        if (!input) return;
+        const start = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? input.value.length;
+        input.value = input.value.slice(0, start) + em + input.value.slice(end);
+        const pos = start + em.length;
+        input.focus();
+        input.setSelectionRange(pos, pos);
+        autoSizeInput();
+      });
+    });
+
+    const uploadDroppedOrPastedFile = file => {
+      if (!file) return;
+      if (file.size > 20 * 1024 * 1024) { toast('File must be smaller than 20 MB for quick upload', 'error'); return; }
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const ext = (file.type?.split('/')[1] || 'bin').replace(/[^a-z0-9]/gi, '');
+          const caption = input?.value?.trim() || '';
+          if (input) { input.value = ''; autoSizeInput(); }
+          const msg = await call('pasteAttachment', {
+            channelId: chId,
+            filename: file.name || `upload.${ext}`,
+            contentType: file.type || 'application/octet-stream',
+            dataBase64: String(reader.result || ''),
+            content: caption,
+            replyToId: SO.replyTo?.id,
+          });
+          SO.replyTo = null;
+          pushMessage(msg);
+          renderChatStage(stage, true, isDm);
+        } catch (err) { toast('Upload failed: ' + err.message, 'error'); }
+      };
+      reader.readAsDataURL(file);
+    };
+
+    const chatWrap = $('#chatWrap', stage);
+    if (chatWrap && !dmPeerBlocked) {
+      let dragDepth = 0;
+      chatWrap.addEventListener('dragenter', e => { if (e.dataTransfer?.types?.includes('Files')) { e.preventDefault(); dragDepth++; chatWrap.classList.add('drag-over'); } });
+      chatWrap.addEventListener('dragover', e => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); });
+      chatWrap.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) chatWrap.classList.remove('drag-over'); });
+      chatWrap.addEventListener('drop', e => {
+        dragDepth = 0;
+        chatWrap.classList.remove('drag-over');
+        const file = e.dataTransfer?.files?.[0];
+        if (file) { e.preventDefault(); uploadDroppedOrPastedFile(file); }
+      });
+    }
 
     input?.addEventListener('input', () => {
+      autoSizeInput();
       const now = Date.now();
       if (input.value.trim() && now - SO.lastTypingSent > 3000) {
         SO.lastTypingSent = now;
@@ -1807,6 +2338,21 @@
       }
     });
     input?.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        $('#chatForm', stage)?.requestSubmit();
+        return;
+      }
+      if (e.key === 'ArrowUp' && !input.value && !SO.editingMsg) {
+        const lastMine = msgs.slice().reverse().find(m => m.author_id === SO.user?.id && m.content);
+        if (lastMine) {
+          e.preventDefault();
+          SO.replyTo = null;
+          SO.editingMsg = lastMine;
+          renderChatStage(stage, false, isDm);
+        }
+        return;
+      }
       if (e.key === 'Escape' && (SO.replyTo || SO.editingMsg)) {
         e.preventDefault();
         e.stopPropagation();
@@ -1821,26 +2367,7 @@
       const file = imgItem.getAsFile();
       if (!file) return;
       e.preventDefault();
-      const reader = new FileReader();
-      reader.onload = async () => {
-        try {
-          const ext = (file.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
-          const caption = input.value.trim();
-          input.value = '';
-          const msg = await call('pasteAttachment', {
-            channelId: chId,
-            filename: file.name || `screenshot.${ext}`,
-            contentType: file.type || 'image/png',
-            dataBase64: String(reader.result || ''),
-            content: caption,
-            replyToId: SO.replyTo?.id,
-          });
-          SO.replyTo = null;
-          pushMessage(msg);
-          renderChatStage(stage, true, isDm);
-        } catch (err) { toast('Paste failed: ' + err.message, 'error'); }
-      };
-      reader.readAsDataURL(file);
+      uploadDroppedOrPastedFile(file);
     });
 
     $('#chatForm', stage)?.addEventListener('submit', async e => {
@@ -1848,6 +2375,7 @@
       const text = input.value.trim();
       if (!text) return;
       input.value = '';
+      autoSizeInput();
       try {
         if (SO.editingMsg) {
           const updated = await call('editMessage', { messageId: SO.editingMsg.id, content: text });
@@ -1863,12 +2391,35 @@
         $('#chatInput', stage)?.focus();
       } catch (err) {
         input.value = text;
+        autoSizeInput();
         toast(err.message, 'error');
       }
     });
 
-    // Feed click delegation: Clip embed, Image lightbox, Message reactions, Hover actions
+    // Feed click delegation: Links, Author Profile, Blocked Toggle, Clip embed, Lightbox, Reactions, Hover actions
     feed?.addEventListener('click', async e => {
+      const extLink = e.target.closest('a[data-ext-url]');
+      if (extLink) {
+        e.preventDefault();
+        call('openUrl', { url: extLink.dataset.extUrl }).catch(() => {});
+        return;
+      }
+      const revealBtn = e.target.closest('[data-toggle-blk]');
+      if (revealBtn) {
+        const mid = revealBtn.dataset.toggleBlk;
+        if (SO.revealedBlockedMsgs.has(mid)) SO.revealedBlockedMsgs.delete(mid);
+        else SO.revealedBlockedMsgs.add(mid);
+        renderChatStage(stage, false, isDm);
+        return;
+      }
+      const authorEl = e.target.closest('[data-author-uid]');
+      if (authorEl) {
+        const uid = authorEl.dataset.authorUid;
+        const m = msgs.find(x => x.author_id === uid);
+        const u = findKnownUserById(uid, m ? { id: uid, username: m.author_name, display_name: m.author_name, avatar_color: m.author_color, avatar_url: m.author_avatar_url, online: false } : null);
+        if (u) openUserProfileModal(u, { squadId: !isDm ? SO.activeSquadId : null, canKick: mySquadOwner && uid !== SO.user?.id });
+        return;
+      }
       const act = e.target.closest('[data-mact]');
       if (act) {
         const mid = act.dataset.mid;
@@ -1881,10 +2432,27 @@
             m.reactions = reactions;
             renderChatStage(stage, false, isDm);
           } catch (err) { toast(err.message, 'error'); }
+        } else if (a === 'reactPick') {
+          openEmojiPicker(act, async em => {
+            try {
+              const reactions = await call('toggleMessageReaction', { messageId: mid, emoji: em });
+              m.reactions = reactions;
+              renderChatStage(stage, false, isDm);
+            } catch (err) { toast(err.message, 'error'); }
+          });
         } else if (a === 'reply') {
           SO.editingMsg = null;
           SO.replyTo = m;
           renderChatStage(stage, false, isDm);
+        } else if (a === 'pin') {
+          try {
+            const updated = await call('togglePinMessage', { messageId: mid });
+            replaceMessage(updated);
+            renderChatStage(stage, false, isDm);
+            toast(updated.pinned ? 'Pinned message' : 'Unpinned message', 'success');
+          } catch (err) { toast(err.message, 'error'); }
+        } else if (a === 'copy') {
+          if (m.content) call('copyText', { text: m.content }).then(() => toast('Message copied', 'success')).catch(() => {});
         } else if (a === 'edit') {
           SO.replyTo = null;
           SO.editingMsg = m;
@@ -1932,10 +2500,19 @@
   }
 
   function buildMessageHtml(m, prev) {
-    const grouped = prev && prev.author_id === m.author_id && !m.reply_to_id && (m.created_at - prev.created_at) < 300_000;
+    const blockedAuthor = isBlocked(m.author_id);
+    if (blockedAuthor && !SO.revealedBlockedMsgs.has(m.id)) {
+      return `<div class="chat-blocked" data-mid="${esc(m.id)}">
+        <span>Blocked message from <b>${esc(m.author_name)}</b></span>
+        <button type="button" class="chat-blocked-btn" data-toggle-blk="${esc(m.id)}">Show message</button>
+      </div>`;
+    }
+    const grouped = prev && !isBlocked(prev.author_id) && sameDay(prev.created_at, m.created_at)
+      && prev.author_id === m.author_id && !m.reply_to_id && (m.created_at - prev.created_at) < 300_000;
     const isMine = SO.user && m.author_id === SO.user.id;
     const isOwner = SO.user && SO.space === 'squad' && SO.squadDetail?.squad?.owner_id === SO.user.id;
     const canDelete = isMine || isOwner;
+    const canPin = SO.space === 'home' || isOwner || isMine;
 
     const replyHtml = m.reply_to_author ? `
       <div class="chat-reply-bar">
@@ -1972,21 +2549,26 @@
     return `<div class="chat-msg${grouped ? '' : ' first'}${SO.editingMsg?.id === m.id ? ' editing' : ''}" data-mid="${esc(m.id)}">
       ${grouped
         ? `<span class="chat-av-spacer">${esc(shortTime)}</span>`
-        : `<span class="chat-av" style="background:${avatarColor(m.author_color)}">${avatarInner(m.author_name, m.author_avatar_url)}</span>`}
+        : `<span class="chat-av clickable" data-author-uid="${esc(m.author_id)}" style="background:${avatarColor(m.author_color)}" title="View profile">${avatarInner(m.author_name, m.author_avatar_url)}</span>`}
       <div class="chat-body">
         ${replyHtml}
         ${!grouped ? `<div class="chat-head">
-          <span class="chat-author" style="color:${avatarColor(m.author_color)}">${esc(m.author_name)}</span>
+          <span class="chat-author clickable" data-author-uid="${esc(m.author_id)}" style="color:${avatarColor(m.author_color)}">${esc(m.author_name)}</span>
           <span class="chat-time">${esc(fmtDate(m.created_at))}</span>
-        </div>` : ''}
-        ${m.content ? `<div class="chat-text">${esc(m.content)}${m.edited_at ? '<span class="chat-edited">(edited)</span>' : ''}</div>` : ''}
+          ${m.pinned ? `<span class="chat-pin-tag">${icon('pin')}Pinned</span>` : ''}
+          ${blockedAuthor ? `<button type="button" class="chat-blocked-btn" data-toggle-blk="${esc(m.id)}" style="margin-left:6px">Hide</button>` : ''}
+        </div>` : (m.pinned ? `<div class="chat-head"><span class="chat-pin-tag">${icon('pin')}Pinned</span></div>` : '')}
+        ${m.content ? `<div class="chat-text">${formatMessageContent(m.content)}${m.edited_at ? '<span class="chat-edited">(edited)</span>' : ''}</div>` : ''}
         ${clipHtml}
         ${attHtml}
         ${reactsHtml}
       </div>
       <div class="msg-actions">
         ${QUICK_MSG_REACTIONS.map(em => `<button class="msg-act" data-mact="react" data-mid="${esc(m.id)}" data-emoji="${em}" title="React ${em}">${em}</button>`).join('')}
+        <button class="msg-act" data-mact="reactPick" data-mid="${esc(m.id)}" title="Add reaction">${icon('smile')}</button>
         <button class="msg-act" data-mact="reply" data-mid="${esc(m.id)}" title="Reply">${icon('reply')}</button>
+        ${canPin ? `<button class="msg-act" data-mact="pin" data-mid="${esc(m.id)}" title="${m.pinned ? 'Unpin message' : 'Pin message'}">${icon('pin')}</button>` : ''}
+        ${m.content ? `<button class="msg-act" data-mact="copy" data-mid="${esc(m.id)}" title="Copy text">${icon('copy')}</button>` : ''}
         ${isMine && m.content ? `<button class="msg-act" data-mact="edit" data-mid="${esc(m.id)}" title="Edit">${icon('pencil')}</button>` : ''}
         ${canDelete ? `<button class="msg-act danger" data-mact="delete" data-mid="${esc(m.id)}" title="Delete">${icon('trash')}</button>` : ''}
       </div>
@@ -2333,6 +2915,381 @@
     } catch (e) { toast(e.message, 'error'); }
   }
 
+  async function closeDmConversation(dm) {
+    if (!dm) return;
+    if (dm.is_group) return leaveGroup(dm);
+    try {
+      await call('closeDm', { channelId: dm.channel_id });
+      SO.dms = SO.dms.filter(d => d.channel_id !== dm.channel_id);
+      SO.unread.delete(dm.channel_id);
+      if (SO.activeDm?.channel_id === dm.channel_id) {
+        SO.activeDm = null;
+        SO.activeChannelId = null;
+        SO.homeSection = 'friends';
+      }
+      renderAllSocial();
+      toast(`Closed DM with ${dmTitle(dm)}`, 'info');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function blockUserWithConfirm(user) {
+    if (!user?.id || user.id === SO.user?.id) return;
+    const label = user.display_name || user.username || 'this user';
+    const ok = await confirmDialog({
+      title: `Block ${label}?`,
+      text: `Blocking @${user.username} will remove them from your friends list and stop them from messaging you, ringing you, or inviting you.`,
+      confirm: 'Block',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const blocked = await call('blockUser', { userId: user.id });
+      if (!SO.blocked.some(u => u.id === blocked.id)) SO.blocked.unshift(blocked);
+      SO.friends = SO.friends.filter(f => f.user.id !== user.id);
+      renderAllSocial();
+      toast(`Blocked @${blocked.username}`, 'info');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function unblockUserById(userId, uname) {
+    if (!userId) return;
+    try {
+      await call('unblockUser', { userId });
+      SO.blocked = SO.blocked.filter(u => u.id !== userId);
+      renderAllSocial();
+      toast(`Unblocked ${uname ? '@' + uname : 'user'}`, 'success');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function kickMemberWithConfirm(squadId, user) {
+    if (!squadId || !user?.id) return;
+    const label = user.display_name || user.username;
+    const ok = await confirmDialog({
+      title: `Kick ${label}?`,
+      text: `@${user.username} will be removed from this server immediately.`,
+      confirm: 'Kick',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const detail = await call('kickSquadMember', { squadId, userId: user.id });
+      if (SO.activeSquadId === squadId) SO.squadDetail = detail;
+      const idx = SO.squads.findIndex(s => s.id === squadId);
+      if (idx >= 0 && detail?.squad) SO.squads[idx] = detail.squad;
+      renderAllSocial();
+      toast(`Kicked @${user.username}`, 'info');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function deleteServerWithConfirm(sq) {
+    if (!sq?.id) return;
+    const ok = await confirmDialog({
+      title: `Delete “${sq.name}”?`,
+      text: 'This permanently deletes the server, all its channels, albums, messages, and shared clips. This cannot be undone.',
+      confirm: 'Delete Server',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await call('deleteSquad', { squadId: sq.id });
+      SO.squads = SO.squads.filter(s => s.id !== sq.id);
+      if (SO.activeSquadId === sq.id) {
+        SO.activeSquadId = SO.squads[0]?.id || null;
+        SO.squadDetail = null;
+        SO.squadClips = [];
+        SO.space = 'home';
+        SO.homeSection = 'friends';
+      }
+      renderAllSocial();
+      toast(`Deleted “${sq.name}”`, 'info');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  /* ============================================================
+     Quick Switcher (Ctrl+K) & Rich User Profile Popout Card
+     ============================================================ */
+  function openQuickSwitcher() {
+    if (!SO.user) return;
+    const items = [];
+    for (const dm of SO.dms) {
+      const title = dmTitle(dm);
+      const memberNames = dm.is_group
+        ? (dm.members || []).map(u => `${u.display_name || ''} ${u.username || ''}`).join(' ')
+        : (dm.peer?.username || '');
+      items.push({
+        key: `dm:${dm.channel_id}`,
+        label: title,
+        sub: dm.is_group ? `Group · ${dm.members?.length || 2} members` : `@${dm.peer?.username || ''}`,
+        tag: dm.is_group ? 'Group' : 'DM',
+        color: dm.is_group ? null : dm.peer?.avatar_color,
+        avatarUrl: dm.is_group ? null : dm.peer?.avatar_url,
+        iconName: dm.is_group ? 'users' : null,
+        primary: (dm.is_group ? title : `${title} ${dm.peer?.username || ''}`).toLowerCase(),
+        search: `${title} ${memberNames}`.toLowerCase(),
+        run: () => {
+          SO.space = 'home';
+          SO.homeSection = 'dm';
+          SO.activeDm = dm;
+          SO.activeChannelId = dm.channel_id;
+          SO.replyTo = SO.editingMsg = null;
+          SO.chatSearch = '';
+          SO.chatSearchResults = null;
+          SO.showPins = false;
+          SO.unread.delete(dm.channel_id);
+          show('squads');
+          renderAllSocial();
+          loadChannelMessages(dm.channel_id);
+        },
+      });
+    }
+    const dmUserIds = new Set(SO.dms.filter(d => !d.is_group && d.peer).map(d => d.peer.id));
+    for (const f of SO.friends.filter(x => x.status === 'accepted' && !dmUserIds.has(x.user.id))) {
+      const u = f.user;
+      items.push({
+        key: `fr:${u.id}`,
+        label: u.display_name || u.username,
+        sub: `@${u.username} · ${statusLabel(userStatus(u))}`,
+        tag: 'Friend',
+        color: u.avatar_color,
+        avatarUrl: u.avatar_url,
+        search: `${u.display_name || ''} ${u.username}`.toLowerCase(),
+        run: () => openDmByUsername(u.username, false),
+      });
+    }
+    for (const sq of SO.squads) {
+      items.push({
+        key: `sq:${sq.id}`,
+        label: sq.name,
+        sub: `${plural(sq.member_count, 'member')} · ${plural(sq.clip_count, 'clip')}`,
+        tag: 'Server',
+        color: sq.icon_color,
+        initials: initials2(sq.name),
+        search: sq.name.toLowerCase(),
+        run: () => {
+          SO.space = 'squad';
+          SO.activeSquadId = sq.id;
+          SO.section = 'clips';
+          SO.activeAlbumId = null;
+          show('squads');
+          loadSquadDetail(sq.id);
+        },
+      });
+    }
+    if (SO.squadDetail?.channels) {
+      const sqName = SO.squadDetail.squad?.name || 'Server';
+      for (const c of SO.squadDetail.channels) {
+        items.push({
+          key: `ch:${c.id}`,
+          label: c.kind === 'voice' ? c.name : `#${c.name}`,
+          sub: sqName,
+          tag: c.kind === 'voice' ? 'Voice' : 'Channel',
+          iconName: c.kind === 'voice' ? 'vol' : 'hash',
+          search: `${c.name} ${sqName}`.toLowerCase(),
+          run: () => {
+            if (c.kind === 'voice') {
+              call('joinVoice', { channelId: c.id, label: c.name, squadId: SO.squadDetail.squad.id }).then(applyVoiceState).catch(e => toast(e.message, 'error'));
+            } else {
+              SO.space = 'squad';
+              SO.activeSquadId = SO.squadDetail.squad.id;
+              SO.section = 'channel';
+              SO.activeChannelId = c.id;
+              SO.chatSearch = '';
+              SO.chatSearchResults = null;
+              SO.showPins = false;
+              SO.unread.delete(c.id);
+              show('squads');
+              renderAllSocial();
+              loadChannelMessages(c.id);
+            }
+          },
+        });
+      }
+    }
+
+    let selIdx = 0;
+    let filtered = items;
+    const m = openModal({
+      title: 'Quick Switcher',
+      body: `<div class="form-stack">
+        <input class="field qs-input" id="qsIn" type="search" placeholder="Jump to a friend, DM, group, server, or channel…" spellcheck="false" autocomplete="off" autofocus>
+        <div class="qs-list" id="qsList"></div>
+      </div>`,
+      actions: [{ label: 'Close' }],
+    });
+    const inp = $('#qsIn', m.el);
+    const listEl = $('#qsList', m.el);
+
+    const rankItem = (it, q) => {
+      const lbl = it.label.toLowerCase().replace(/^#/, '');
+      const pri = (it.primary || lbl).toLowerCase();
+      if (lbl === q || pri.split(/\s+/).includes(q)) return 0;
+      if (lbl.startsWith(q) || pri.split(/\s+/).some(w => w.startsWith(q))) return 1;
+      if (pri.includes(q)) return 2;
+      return 3;
+    };
+
+    const draw = () => {
+      const q = inp.value.trim().toLowerCase().replace(/^[@#]/, '');
+      filtered = q
+        ? items.filter(it => it.search.includes(q)).sort((a, b) => rankItem(a, q) - rankItem(b, q))
+        : items.slice(0, 12);
+      selIdx = clamp(selIdx, 0, Math.max(0, filtered.length - 1));
+      if (!filtered.length) {
+        listEl.innerHTML = `<div class="sq-empty-note" style="padding:18px;text-align:center">No matches for “${esc(inp.value.trim())}”.</div>`;
+        return;
+      }
+      listEl.innerHTML = filtered.map((it, idx) => `
+        <button type="button" class="qs-row${idx === selIdx ? ' active' : ''}" data-qs-idx="${idx}">
+          ${it.iconName ? icon(it.iconName)
+            : `<span class="acct-av" style="background:${avatarColor(it.color)}">${it.initials ? esc(it.initials) : avatarInner(it.label, it.avatarUrl)}</span>`}
+          <span class="qs-meta"><b>${esc(it.label)}</b><span>${esc(it.sub)}</span></span>
+          <span class="qs-tag">${esc(it.tag)}</span>
+        </button>
+      `).join('');
+    };
+    draw();
+
+    const activate = idx => {
+      const it = filtered[idx];
+      if (!it) return;
+      m.close();
+      it.run();
+    };
+    inp.addEventListener('input', () => { selIdx = 0; draw(); });
+    inp.addEventListener('keydown', e => {
+      if (e.key === 'ArrowDown') { e.preventDefault(); selIdx = Math.min(filtered.length - 1, selIdx + 1); draw(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); selIdx = Math.max(0, selIdx - 1); draw(); }
+      else if (e.key === 'Enter' && filtered.length) { e.preventDefault(); activate(selIdx); }
+    });
+    listEl.addEventListener('click', e => {
+      const row = e.target.closest('[data-qs-idx]');
+      if (row) activate(+row.dataset.qsIdx);
+    });
+  }
+
+  function openUserProfileModal(user, opts = {}) {
+    if (!user) return;
+    const isMe = SO.user && user.id === SO.user.id;
+    const st = isMe ? SO.status : userStatus(user);
+    const blocked = !isMe && isBlocked(user.id);
+    const friendEntry = !isMe ? SO.friends.find(f => f.user.id === user.id) : null;
+    const joinedStr = user.created_at ? new Date(user.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : 'LiteClip member';
+    const bannerColor = avatarColor(user.avatar_color);
+    const name = user.display_name || user.username;
+
+    const friendBtnHtml = isMe ? ''
+      : blocked ? ''
+      : friendEntry?.status === 'accepted'
+        ? `<button type="button" class="btn btn-ghost" id="upRemoveFr">${icon('trash')}Remove Friend</button>`
+        : friendEntry?.status === 'pending_incoming'
+          ? `<button type="button" class="btn btn-success" id="upAcceptFr">${icon('check')}Accept Request</button>`
+          : friendEntry?.status === 'pending_outgoing'
+            ? `<button type="button" class="btn btn-ghost" disabled>Request Sent</button>`
+            : `<button type="button" class="btn btn-primary" id="upAddFr">${icon('userPlus')}Add Friend</button>`;
+
+    const m = openModal({
+      title: isMe ? 'Your Profile' : name,
+      body: `<div class="prof-card">
+        <div class="prof-banner" style="background:linear-gradient(135deg, ${bannerColor}, color-mix(in srgb, ${bannerColor} 45%, #0e1016))"></div>
+        <div class="prof-head">
+          <div class="prof-av-lg">
+            <span class="prof-av-lg-in" style="background:${bannerColor}">${avatarInner(name, user.avatar_url)}</span>
+            <span class="dm-av-dot${st === 'online' ? ' on' : st === 'idle' ? ' idle' : st === 'dnd' ? ' dnd' : ''}"></span>
+          </div>
+          <div class="prof-ident">
+            <h3>${esc(name)}</h3>
+            <div class="prof-ident-sub">
+              <span>@${esc(user.username)}</span>
+              <span class="prof-status-pill ${esc(st)}"><i></i>${esc(statusLabel(st))}</span>
+            </div>
+          </div>
+        </div>
+        <div class="prof-meta-box">
+          <b>LiteClip Member Since</b>
+          <span>${esc(joinedStr)}</span>
+        </div>
+        ${!isMe && !blocked ? `
+          <form class="prof-quick-msg" id="upQuickForm">
+            <input class="field" id="upQuickIn" type="text" placeholder="Message @${esc(user.username)}…" autocomplete="off">
+            <button class="btn btn-primary" type="submit">${icon('send')}Send</button>
+          </form>
+        ` : ''}
+        <div class="prof-acts">
+          ${isMe ? `<button type="button" class="btn btn-primary" id="upEditMe">${icon('pencil')}Edit Profile</button>` : `
+            ${!blocked ? `<button type="button" class="btn" id="upCall">${icon('phone')}Call</button>` : ''}
+            ${friendBtnHtml}
+            <button type="button" class="btn btn-ghost" id="upCopy">${icon('copy')}Copy @username</button>
+            <button type="button" class="btn ${blocked ? '' : 'btn-danger'}" id="upBlock">${icon('ban')}${blocked ? 'Unblock' : 'Block'}</button>
+            ${opts.canKick && opts.squadId ? `<button type="button" class="btn btn-danger" id="upKick">${icon('logout')}Kick</button>` : ''}
+          `}
+        </div>
+      </div>`,
+      actions: [{ label: 'Close' }],
+    });
+
+    $('#upEditMe', m.el)?.addEventListener('click', () => { m.close(); openProfileModal(false); });
+    $('#upCopy', m.el)?.addEventListener('click', () => call('copyText', { text: user.username }).then(() => toast('Username copied', 'success')));
+    $('#upCall', m.el)?.addEventListener('click', () => { m.close(); openDmByUsername(user.username, true); });
+    $('#upAddFr', m.el)?.addEventListener('click', async () => {
+      try {
+        const entry = await call('sendFriendRequest', { username: user.username });
+        upsertFriend(entry);
+        m.close();
+        renderAllSocial();
+        toast(`Friend request sent to @${entry.user.username}`, 'success');
+      } catch (e) { toast(e.message, 'error'); }
+    });
+    $('#upAcceptFr', m.el)?.addEventListener('click', async () => {
+      try {
+        const entry = await call('acceptFriend', { userId: user.id });
+        upsertFriend(entry);
+        m.close();
+        renderAllSocial();
+        toast(`You and @${entry.user.username} are now friends!`, 'success');
+      } catch (e) { toast(e.message, 'error'); }
+    });
+    $('#upRemoveFr', m.el)?.addEventListener('click', async () => {
+      try {
+        await call('removeFriend', { userId: user.id });
+        SO.friends = SO.friends.filter(f => f.user.id !== user.id);
+        m.close();
+        renderAllSocial();
+        toast(`Removed @${user.username}`, 'info');
+      } catch (e) { toast(e.message, 'error'); }
+    });
+    $('#upBlock', m.el)?.addEventListener('click', () => {
+      m.close();
+      if (blocked) unblockUserById(user.id, user.username);
+      else blockUserWithConfirm(user);
+    });
+    $('#upKick', m.el)?.addEventListener('click', () => {
+      m.close();
+      kickMemberWithConfirm(opts.squadId, user);
+    });
+    $('#upQuickForm', m.el)?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const inp = $('#upQuickIn', m.el);
+      const text = inp.value.trim();
+      if (!text) return;
+      m.busy = true;
+      try {
+        const dm = await call('createDm', { username: user.username });
+        upsertDm(dm);
+        const sent = await call('sendMessage', { channelId: dm.channel_id, content: text });
+        pushMessage(sent);
+        m.close();
+        SO.space = 'home';
+        SO.homeSection = 'dm';
+        SO.activeDm = dm;
+        SO.activeChannelId = dm.channel_id;
+        show('squads');
+        renderAllSocial();
+        loadChannelMessages(dm.channel_id);
+      } catch (err) { toast(err.message, 'error'); }
+      finally { m.busy = false; }
+    });
+  }
+
   /* ============================================================
      Server, Channel, Album, Profile & Post-Clip Modals
      ============================================================ */
@@ -2381,6 +3338,7 @@
 
   function openServerSettingsModal(sq) {
     let pickedColor = avatarColor(sq.icon_color);
+    const isOwner = SO.user && sq.owner_id === SO.user.id;
     const m = openModal({
       title: `Server Settings — ${sq.name}`,
       body: `<div class="form-stack">
@@ -2396,6 +3354,10 @@
             <button class="btn btn-ghost" type="button" id="msRegen">${icon('refresh')}New</button>
           </div>
         </label>
+        ${isOwner ? `<div class="danger-zone">
+          <span>Permanently delete this server and all its channels &amp; clips.</span>
+          <button class="btn btn-danger" type="button" id="msDelete">${icon('trash')}Delete Server</button>
+        </div>` : ''}
         <p class="field-error" id="mErr" hidden></p>
       </div>`,
       actions: [{ label: 'Cancel' }, { label: 'Save', kind: 'primary', run: submit }],
@@ -2416,6 +3378,7 @@
         toast('New invite code generated', 'success');
       } catch (e) { toast(e.message, 'error'); }
     });
+    $('#msDelete', m.el)?.addEventListener('click', () => { m.close(); deleteServerWithConfirm(sq); });
     async function submit() {
       const name = inp.value.trim();
       if (!name) { err.textContent = 'Server name can’t be empty'; err.hidden = false; return; }
@@ -3035,7 +3998,7 @@
 
   window.__socialOpenHome = section => {
     SO.space = 'home';
-    SO.homeSection = section || 'friends';
+    if (section) SO.homeSection = section;
   };
 
   window.__socialOnState = st => {
@@ -3084,9 +4047,14 @@
         const msg = ev.message;
         if (!msg) break;
         pushMessage(msg);
+        const isKnownSquadCh = (SO.squadDetail?.channels || []).some(c => c.id === msg.channel_id);
+        const isKnownDm = SO.dms.some(d => d.channel_id === msg.channel_id);
+        if (!isKnownSquadCh && !isKnownDm && !isBlocked(msg.author_id)) {
+          call('listDms').then(dms => { if (Array.isArray(dms)) { SO.dms = dms; renderAllSocial(); } }).catch(() => {});
+        }
         if (S.view === 'squads' && activeChannel() === msg.channel_id) {
           renderSquadStage(true);
-        } else if (msg.author_id !== SO.user?.id) {
+        } else if (msg.author_id !== SO.user?.id && !isBlocked(msg.author_id) && !isChannelMuted(msg.channel_id)) {
           SO.unread.add(msg.channel_id);
           renderAllSocial();
         }
@@ -3144,6 +4112,20 @@
         if (ev.squad) applySquadUpdate(ev.squad);
         break;
       }
+      case 'squad_removed': {
+        const sid = ev.squad_id;
+        if (!sid) break;
+        SO.squads = SO.squads.filter(s => s.id !== sid);
+        if (SO.activeSquadId === sid) {
+          SO.activeSquadId = SO.squads[0]?.id || null;
+          SO.squadDetail = null;
+          SO.squadClips = [];
+          SO.space = 'home';
+          SO.homeSection = 'friends';
+        }
+        renderAllSocial();
+        break;
+      }
       case 'clip_posted': {
         if (ev.squad_id === SO.activeSquadId && ev.clip && !SO.squadClips.some(c => c.id === ev.clip.id)) {
           SO.squadClips.unshift(ev.clip);
@@ -3161,13 +4143,15 @@
         break;
       }
       case 'presence_updated': {
-        for (const f of SO.friends) if (f.user.id === ev.user_id) f.user.online = !!ev.online;
+        const online = !!ev.online;
+        const st = ev.status || (online ? 'online' : 'offline');
+        for (const f of SO.friends) if (f.user.id === ev.user_id) { f.user.online = online; f.user.status = st; }
         for (const dm of SO.dms) {
-          if (dm.peer?.id === ev.user_id) dm.peer.online = !!ev.online;
-          for (const m of dm.members || []) if (m.id === ev.user_id) m.online = !!ev.online;
+          if (dm.peer?.id === ev.user_id) { dm.peer.online = online; dm.peer.status = st; }
+          for (const m of dm.members || []) if (m.id === ev.user_id) { m.online = online; m.status = st; }
         }
         if (SO.squadDetail?.members) {
-          for (const m of SO.squadDetail.members) if (m.user.id === ev.user_id) m.user.online = !!ev.online;
+          for (const m of SO.squadDetail.members) if (m.user.id === ev.user_id) { m.user.online = online; m.user.status = st; }
         }
         if (S.view === 'squads') renderSquadsView();
         break;
@@ -3212,14 +4196,21 @@
     const avFilip = mockPortrait('#e5484d', '#7f1d1d', '#fde68a', '#1f2937');
     const avFendo = mockPortrait('#3b82f6', '#1e3a8a', '#e0f2fe', '#0f172a');
     const avBajci = mockPortrait('#10b981', '#065f46', '#d1fae5', '#111827');
-    const mockUser = { id: 'u-filip', username: 'filip', display_name: 'Filip', avatar_color: '#e5484d', avatar_url: avFilip, created_at: now - 864e5 * 20, online: true };
-    const mockFendo = { id: 'u-fendo', username: 'fendo', display_name: 'Fendo', avatar_color: '#60a5fa', avatar_url: avFendo, created_at: now - 864e5 * 12, online: true };
-    const mockBajci = { id: 'u-bajci', username: 'bajciboss', display_name: 'Bajci', avatar_color: '#46d68f', avatar_url: avBajci, created_at: now - 864e5 * 10, online: true };
-    const mockMuff = { id: 'u-muff', username: '2muff', display_name: '2muff', avatar_color: '#f0a43c', avatar_url: null, created_at: now - 864e5 * 4, online: false };
-    const mockSquads = [
+    const mockUser = { id: 'u-filip', username: 'filip', display_name: 'Filip', avatar_color: '#e5484d', avatar_url: avFilip, created_at: now - 864e5 * 20, online: true, status: 'online' };
+    const mockFendo = { id: 'u-fendo', username: 'fendo', display_name: 'Fendo', avatar_color: '#60a5fa', avatar_url: avFendo, created_at: now - 864e5 * 12, online: true, status: 'online' };
+    const mockBajci = { id: 'u-bajci', username: 'bajciboss', display_name: 'Bajci', avatar_color: '#46d68f', avatar_url: avBajci, created_at: now - 864e5 * 10, online: true, status: 'idle' };
+    const mockMuff = { id: 'u-muff', username: '2muff', display_name: '2muff', avatar_color: '#f0a43c', avatar_url: null, created_at: now - 864e5 * 4, online: false, status: 'offline' };
+    let mockSquads = [
       { id: 'sq-1', name: 'Late Night Stack', invite_code: 'SZNSWCXN', icon_color: '#e5484d', owner_id: mockUser.id, created_at: now - 864e5 * 5, member_count: 4, clip_count: 2 },
       { id: 'sq-2', name: 'CS2 Premier', invite_code: 'CS2PRMR9', icon_color: '#6366f1', owner_id: mockFendo.id, created_at: now - 864e5 * 2, member_count: 3, clip_count: 1 },
     ];
+    let mockSquadMembers = [
+      { user: mockUser, role: 'owner', joined_at: now },
+      { user: mockFendo, role: 'member', joined_at: now },
+      { user: mockBajci, role: 'member', joined_at: now },
+      { user: mockMuff, role: 'member', joined_at: now },
+    ];
+    let mockBlocked = [];
     let signedIn = !location.hash.includes('loggedout');
     let voiceState = {
       connected: location.hash.includes('incall') || location.hash.includes('groupcall'),
@@ -3260,10 +4251,14 @@
         { id: 'm-1', channel_id: 'ch-1', author_id: mockFendo.id, author_name: 'Fendo', author_color: '#60a5fa', content: 'Hop in Ranked Comms, we need one more', created_at: now - 1800e3, reactions: [{ emoji: '🔥', count: 2, reacted_by_me: true }] },
         { id: 'm-2', channel_id: 'ch-1', author_id: mockUser.id, author_name: 'Filip', author_color: '#e5484d', content: 'Joining in 2 mins, just posted that Ascent 1v4 to the album', created_at: now - 900e3, reply_to_id: 'm-1', reply_to_author: 'Fendo', reply_to_preview: 'Hop in Ranked Comms, we need one more', reactions: [] },
       ],
+      'dm-1': [
+        { id: 'dm1-1', channel_id: 'dm-1', author_id: mockFendo.id, author_name: 'Fendo', author_color: '#60a5fa', author_avatar_url: avFendo, content: 'Check out **Mirage A-site smoke** — `bind v noclip` works in practice!', created_at: now - 864e5 - 3600e3, reactions: [{ emoji: '🔥', count: 1, reacted_by_me: true }], pinned: true },
+        { id: 'dm1-2', channel_id: 'dm-1', author_id: mockUser.id, author_name: 'Filip', author_color: '#e5484d', author_avatar_url: avFilip, content: 'That Ascent clutch was crazy, watch https://liteclip.labeltranslator.com', created_at: now - 1200e3, reactions: [], pinned: false },
+      ],
       'grp-1': [
-        { id: 'gm-1', channel_id: 'grp-1', author_id: mockFendo.id, author_name: 'Fendo', author_color: '#60a5fa', author_avatar_url: avFendo, content: 'Started the Friday Stack call — jump in!', created_at: now - 600e3, reactions: [{ emoji: '🔥', count: 2, reacted_by_me: true }] },
-        { id: 'gm-2', channel_id: 'grp-1', author_id: mockBajci.id, author_name: 'Bajci', author_color: '#46d68f', author_avatar_url: avBajci, content: 'Grabbing water, muted for 30s', created_at: now - 420e3, reply_to_id: 'gm-1', reply_to_author: 'Fendo', reply_to_preview: 'Started the Friday Stack call — jump in!', edited_at: now - 400e3, reactions: [{ emoji: '😂', count: 1, reacted_by_me: false }] },
-        { id: 'gm-3', channel_id: 'grp-1', author_id: mockUser.id, author_name: 'Filip', author_color: '#e5484d', author_avatar_url: avFilip, content: 'On my way, just trimmed that Mirage clip', created_at: now - 120e3, reactions: [] },
+        { id: 'gm-1', channel_id: 'grp-1', author_id: mockFendo.id, author_name: 'Fendo', author_color: '#60a5fa', author_avatar_url: avFendo, content: 'Started the Friday Stack call — jump in!', created_at: now - 600e3, reactions: [{ emoji: '🔥', count: 2, reacted_by_me: true }], pinned: true },
+        { id: 'gm-2', channel_id: 'grp-1', author_id: mockBajci.id, author_name: 'Bajci', author_color: '#46d68f', author_avatar_url: avBajci, content: 'Grabbing water, muted for 30s', created_at: now - 420e3, reply_to_id: 'gm-1', reply_to_author: 'Fendo', reply_to_preview: 'Started the Friday Stack call — jump in!', edited_at: now - 400e3, reactions: [{ emoji: '😂', count: 1, reacted_by_me: false }], pinned: false },
+        { id: 'gm-3', channel_id: 'grp-1', author_id: mockUser.id, author_name: 'Filip', author_color: '#e5484d', author_avatar_url: avFilip, content: 'On my way, just trimmed that Mirage clip', created_at: now - 120e3, reactions: [], pinned: false },
       ],
     };
     let mockFriends = [
@@ -3273,7 +4268,7 @@
     ];
 
     window.__mockSocialApi = {
-      serverHealth: () => ({ status: 'ok', version: '2.5.0' }),
+      serverHealth: () => ({ status: 'ok', version: '2.6.0' }),
       authLogin: ({ username }, _, ctx) => { signedIn = true; mockUser.username = username; mockUser.display_name = username; ctx.state.account = mockUser; ctx.state.wsConnected = true; return mockUser; },
       authRegister: ({ username, displayName }, _, ctx) => { signedIn = true; mockUser.username = username; mockUser.display_name = displayName || username; ctx.state.account = mockUser; ctx.state.wsConnected = true; return mockUser; },
       authLogout: (_, __, ctx) => { signedIn = false; ctx.state.account = null; ctx.state.wsConnected = false; return null; },
@@ -3283,27 +4278,34 @@
       listSquads: () => signedIn ? mockSquads : [],
       getSquad: ({ squadId }) => ({
         squad: mockSquads.find(s => s.id === squadId) || mockSquads[0],
-        members: [
-          { user: mockUser, role: 'owner', joined_at: now },
-          { user: mockFendo, role: 'member', joined_at: now },
-          { user: mockBajci, role: 'member', joined_at: now },
-          { user: mockMuff, role: 'member', joined_at: now },
-        ],
+        members: mockSquadMembers,
         channels: mockChannels,
         albums: mockAlbums,
         voice_states: voiceState.rooms.filter(r => r.squad_id === squadId),
       }),
       updateSquad: ({ squadId, name, iconColor }) => { const s = mockSquads.find(x => x.id === squadId); if (s) { if (name) s.name = name; if (iconColor) s.icon_color = iconColor; } return s; },
+      kickSquadMember: ({ squadId, userId }) => {
+        mockSquadMembers = mockSquadMembers.filter(m => m.user.id !== userId);
+        const s = mockSquads.find(x => x.id === squadId) || mockSquads[0];
+        if (s) s.member_count = mockSquadMembers.length;
+        return { squad: s, members: mockSquadMembers, channels: mockChannels, albums: mockAlbums, voice_states: [] };
+      },
+      deleteSquad: ({ squadId }) => { mockSquads = mockSquads.filter(s => s.id !== squadId); return null; },
       regenerateInvite: ({ squadId }) => { const s = mockSquads.find(x => x.id === squadId); if (s) s.invite_code = 'NEWCODE8'; return s; },
       renameChannel: ({ channelId, name }) => { const c = mockChannels.find(x => x.id === channelId); if (c) c.name = name; return c; },
       listSquadClips: (_, __, ctx) => [
         { id: 'sc-1', squad_id: 'sq-1', uploader_id: mockUser.id, uploader_name: 'Filip', uploader_color: '#e5484d', title: '1v4 clutch on Ascent', description: '', game: 'Valorant', duration: 45.2, width: 1920, height: 1080, size_bytes: 34_000_000, has_thumb: true, stream_url: '', thumb_url: ctx.thumb(340, 3), album_ids: ['alb-1'], reactions: [{ emoji: 'fire', count: 3, reacted_by_me: true }, { emoji: 'skull', count: 1, reacted_by_me: false }], comment_count: 2, created_at: now - 3600e3 * 4 },
         { id: 'sc-2', squad_id: 'sq-1', uploader_id: mockFendo.id, uploader_name: 'Fendo', uploader_color: '#60a5fa', title: 'Ceiling shot double tap', description: '', game: 'Rocket League', duration: 22.4, width: 1920, height: 1080, size_bytes: 18_500_000, has_thumb: true, stream_url: '', thumb_url: ctx.thumb(190, 5), album_ids: ['alb-1'], reactions: [{ emoji: 'clap', count: 2, reacted_by_me: false }], comment_count: 0, created_at: now - 3600e3 * 18 },
       ],
-      listMessages: ({ channelId }) => mockMsgs[channelId] || [],
+      listMessages: ({ channelId, q, pinned }) => {
+        let list = mockMsgs[channelId] || [];
+        if (q) list = list.filter(m => (m.content || '').toLowerCase().includes(q.toLowerCase()));
+        if (pinned) list = list.filter(m => m.pinned);
+        return list;
+      },
       sendMessage: ({ channelId, content, replyToId }) => {
         const ref = replyToId ? (mockMsgs[channelId] || []).find(x => x.id === replyToId) : null;
-        const m = { id: 'm-' + Date.now(), channel_id: channelId, author_id: mockUser.id, author_name: mockUser.display_name, author_color: mockUser.avatar_color, content, created_at: Date.now(), reply_to_id: ref?.id || null, reply_to_author: ref?.author_name || null, reply_to_preview: ref?.content || null, reactions: [] };
+        const m = { id: 'm-' + Date.now(), channel_id: channelId, author_id: mockUser.id, author_name: mockUser.display_name, author_color: mockUser.avatar_color, author_avatar_url: mockUser.avatar_url, content, created_at: Date.now(), reply_to_id: ref?.id || null, reply_to_author: ref?.author_name || null, reply_to_preview: ref?.content || null, reactions: [], pinned: false };
         (mockMsgs[channelId] ||= []).push(m);
         return m;
       },
@@ -3317,6 +4319,13 @@
       deleteMessage: ({ messageId }) => {
         for (const k of Object.keys(mockMsgs)) mockMsgs[k] = mockMsgs[k].filter(x => x.id !== messageId);
         return null;
+      },
+      togglePinMessage: ({ messageId }) => {
+        for (const list of Object.values(mockMsgs)) {
+          const m = list.find(x => x.id === messageId);
+          if (m) { m.pinned = !m.pinned; return m; }
+        }
+        throw new Error('Not found');
       },
       toggleMessageReaction: ({ messageId, emoji }) => {
         for (const list of Object.values(mockMsgs)) {
@@ -3336,6 +4345,7 @@
       sendTyping: () => null,
       declineCall: () => null,
       setPresenceStatus: () => null,
+      setMutedChannels: () => null,
       setVoiceQuick: (args, _, ctx) => {
         if (args.echoCancellation !== undefined) ctx.state.settings.voiceEchoCancellation = args.echoCancellation;
         if (args.autoGain !== undefined) ctx.state.settings.voiceAutoGain = args.autoGain;
@@ -3348,6 +4358,7 @@
       playSfx: () => null,
       listDms: () => mockDms,
       createDm: ({ username }) => mockDms.find(d => !d.is_group && d.peer.username === username) || { channel_id: 'dm-' + username, peer: mockFendo, is_group: false, members: [mockUser, mockFendo] },
+      closeDm: ({ channelId }) => { mockDms = mockDms.filter(d => d.channel_id !== channelId); return null; },
       createGroupDm: ({ name, usernames }) => {
         const g = { channel_id: 'grp-' + Date.now(), peer: mockFendo, is_group: true, name: name || usernames.join(', '), members: [mockUser, mockFendo, mockBajci], last_message: null, last_message_at: Date.now() };
         mockDms.unshift(g);
@@ -3357,6 +4368,14 @@
       addGroupMember: ({ channelId }) => mockDms.find(d => d.channel_id === channelId),
       leaveGroupDm: ({ channelId }) => { mockDms = mockDms.filter(d => d.channel_id !== channelId); return null; },
       listFriends: () => mockFriends,
+      listBlocked: () => mockBlocked,
+      blockUser: ({ userId }) => {
+        const u = [mockFendo, mockBajci, mockMuff].find(x => x.id === userId) || { id: userId, username: userId, display_name: userId, avatar_color: '#6366f1', created_at: now, online: false };
+        if (!mockBlocked.some(x => x.id === u.id)) mockBlocked.unshift(u);
+        mockFriends = mockFriends.filter(f => f.user.id !== userId);
+        return u;
+      },
+      unblockUser: ({ userId }) => { mockBlocked = mockBlocked.filter(u => u.id !== userId); return null; },
       searchUsers: ({ query }) => [{ id: 'u-q', username: query, display_name: query, avatar_color: '#a78bfa', created_at: now, online: true }],
       sendFriendRequest: ({ username }) => ({ user: { id: 'u-' + username, username, display_name: username, avatar_color: '#a78bfa', created_at: now, online: false }, status: 'pending_outgoing', since: Date.now() }),
       acceptFriend: ({ userId }) => { const f = mockFriends.find(x => x.user.id === userId); if (f) f.status = 'accepted'; return f; },

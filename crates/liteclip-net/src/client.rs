@@ -542,12 +542,30 @@ impl SquadClient {
         before: Option<i64>,
         limit: Option<i64>,
     ) -> Result<Vec<ChatMessage>> {
+        self.list_messages_filtered(channel_id, before, limit, None, false)
+            .await
+    }
+
+    pub async fn list_messages_filtered(
+        &self,
+        channel_id: &str,
+        before: Option<i64>,
+        limit: Option<i64>,
+        q: Option<&str>,
+        pinned: bool,
+    ) -> Result<Vec<ChatMessage>> {
         let mut query: Vec<(&str, String)> = Vec::new();
         if let Some(b) = before {
             query.push(("before", b.to_string()));
         }
         if let Some(l) = limit {
             query.push(("limit", l.to_string()));
+        }
+        if let Some(s) = q.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("q", s.to_string()));
+        }
+        if pinned {
+            query.push(("pinned", "true".to_string()));
         }
         let req = self
             .request(
@@ -602,6 +620,11 @@ impl SquadClient {
             .json(&ToggleReactionRequest {
                 emoji: emoji.to_string(),
             });
+        self.send_json(req).await
+    }
+
+    pub async fn toggle_pin_message(&self, message_id: &str) -> Result<ChatMessage> {
+        let req = self.request(Method::POST, &format!("/api/messages/{message_id}/pin"), true);
         self.send_json(req).await
     }
 
@@ -677,6 +700,11 @@ impl SquadClient {
         };
         let req = self.request(Method::POST, "/api/dms", true).json(&body);
         self.send_json(req).await
+    }
+
+    pub async fn close_dm(&self, channel_id: &str) -> Result<()> {
+        let req = self.request(Method::DELETE, &format!("/api/dms/{channel_id}"), true);
+        self.send_empty(req).await
     }
 
     pub async fn create_group_dm(
@@ -770,6 +798,39 @@ impl SquadClient {
             .request(Method::POST, &format!("/api/squads/{squad_id}/members"), true)
             .json(&body);
         self.send_json(req).await
+    }
+
+    pub async fn kick_squad_member(
+        &self,
+        squad_id: &str,
+        user_id: &str,
+    ) -> Result<SquadDetail> {
+        let req = self.request(
+            Method::DELETE,
+            &format!("/api/squads/{squad_id}/members/{user_id}"),
+            true,
+        );
+        self.send_json(req).await
+    }
+
+    pub async fn delete_squad(&self, squad_id: &str) -> Result<()> {
+        let req = self.request(Method::DELETE, &format!("/api/squads/{squad_id}"), true);
+        self.send_empty(req).await
+    }
+
+    pub async fn list_blocked(&self) -> Result<Vec<UserPublic>> {
+        let req = self.request(Method::GET, "/api/blocks", true);
+        self.send_json(req).await
+    }
+
+    pub async fn block_user(&self, user_id: &str) -> Result<UserPublic> {
+        let req = self.request(Method::POST, &format!("/api/blocks/{user_id}"), true);
+        self.send_json(req).await
+    }
+
+    pub async fn unblock_user(&self, user_id: &str) -> Result<()> {
+        let req = self.request(Method::DELETE, &format!("/api/blocks/{user_id}"), true);
+        self.send_empty(req).await
     }
 
     // ---- WebSocket Live Connection ----

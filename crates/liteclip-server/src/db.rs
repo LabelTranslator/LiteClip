@@ -89,6 +89,7 @@ impl UserRow {
             avatar_url,
             created_at: self.created_at,
             online,
+            status: if online { Some("online".into()) } else { None },
         }
     }
 }
@@ -360,6 +361,14 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_friendships_a ON friendships(user_a);
             CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships(user_b);
+
+            CREATE TABLE IF NOT EXISTS blocked_users (
+                blocker_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (blocker_id, blocked_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_blocked_users_blocked ON blocked_users(blocked_id);
             ",
         )
         .context("failed to initialize sqlite schema")?;
@@ -367,6 +376,9 @@ impl Database {
         // Backward-compatible additive migrations for existing databases.
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN edited_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_to_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN pinned_at INTEGER", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN pinned_by TEXT", []);
+        let _ = conn.execute("ALTER TABLE dm_participants ADD COLUMN hidden_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE users ADD COLUMN avatar_ext TEXT", []);
         let _ = conn.execute("ALTER TABLE users ADD COLUMN avatar_updated_at INTEGER", []);
 
@@ -686,6 +698,7 @@ impl Database {
                         avatar_url,
                         created_at: r.get(4)?,
                         online: false,
+                        status: None,
                     },
                     role: r.get(7)?,
                     joined_at: r.get(8)?,
@@ -813,6 +826,117 @@ impl Database {
             voice_channel_ids,
             deleted_clips,
         })
+    }
+
+    /// Kicks a member from a squad (owner/admin only; cannot kick self or owner).
+    /// Returns the squad's voice channel IDs so the caller can disconnect them from voice.
+    pub fn kick_squad_member(
+        &self,
+        squad_id: &str,
+        requester_id: &str,
+        target_user_id: &str,
+    ) -> DbResult<Vec<String>> {
+        if requester_id == target_user_id {
+            return Err(DbError::BadRequest(
+                "Use Leave Server to leave your own server".into(),
+            ));
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let req_role: Option<String> = tx
+            .query_row(
+                "SELECT role FROM squad_members WHERE squad_id = ?1 AND user_id = ?2",
+                params![squad_id, requester_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if !matches!(req_role.as_deref(), Some("owner" | "admin")) {
+            return Err(DbError::Forbidden(
+                "Only server owners or admins can kick members",
+            ));
+        }
+
+        let target_role: Option<String> = tx
+            .query_row(
+                "SELECT role FROM squad_members WHERE squad_id = ?1 AND user_id = ?2",
+                params![squad_id, target_user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(target_role) = target_role else {
+            return Err(DbError::NotFound("Member not found in this server"));
+        };
+        if target_role == "owner" {
+            return Err(DbError::Forbidden("Cannot kick the server owner"));
+        }
+
+        let voice_channel_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM channels WHERE squad_id = ?1 AND kind = 'voice'",
+            )?;
+            stmt.query_map(params![squad_id], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        tx.execute(
+            "DELETE FROM squad_members WHERE squad_id = ?1 AND user_id = ?2",
+            params![squad_id, target_user_id],
+        )?;
+        tx.commit()?;
+        Ok(voice_channel_ids)
+    }
+
+    /// Permanently deletes a squad (owner only). Returns `(member_ids, voice_channel_ids, deleted_clips)`.
+    pub fn delete_squad(
+        &self,
+        squad_id: &str,
+        requester_id: &str,
+    ) -> DbResult<(Vec<String>, Vec<String>, Vec<(String, bool)>)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let owner_id: Option<String> = tx
+            .query_row(
+                "SELECT owner_id FROM squads WHERE id = ?1",
+                params![squad_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner_id) = owner_id else {
+            return Err(DbError::NotFound("Server not found"));
+        };
+        if owner_id != requester_id {
+            return Err(DbError::Forbidden(
+                "Only the server owner can delete this server",
+            ));
+        }
+
+        let member_ids: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT user_id FROM squad_members WHERE squad_id = ?1")?;
+            stmt.query_map(params![squad_id], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let voice_channel_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM channels WHERE squad_id = ?1 AND kind = 'voice'",
+            )?;
+            stmt.query_map(params![squad_id], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let deleted_clips: Vec<(String, bool)> = {
+            let mut stmt =
+                tx.prepare("SELECT id, has_thumb FROM clips WHERE squad_id = ?1")?;
+            stmt.query_map(params![squad_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        tx.execute("DELETE FROM squads WHERE id = ?1", params![squad_id])?;
+        tx.commit()?;
+        Ok((member_ids, voice_channel_ids, deleted_clips))
     }
 
     // ---- Channels ----
@@ -1486,10 +1610,37 @@ impl Database {
         viewer_id: &str,
         before: Option<i64>,
         limit: usize,
+        query: Option<&str>,
+        pinned_only: bool,
     ) -> DbResult<Vec<ChatMessage>> {
         let conn = self.conn.lock();
         let limit_i64 = limit as i64;
-        let msg_ids: Vec<String> = if let Some(before_ts) = before {
+        let clean_q = query.map(str::trim).filter(|s| !s.is_empty());
+        let msg_ids: Vec<String> = if let Some(q) = clean_q {
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            let mut stmt = conn.prepare(
+                "SELECT id FROM messages
+                 WHERE channel_id = ?1
+                   AND content LIKE ?2 ESCAPE '\\' COLLATE NOCASE
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?3",
+            )?;
+            stmt.query_map(params![channel_id, pattern, limit_i64], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        } else if pinned_only {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM messages
+                 WHERE channel_id = ?1 AND pinned_at IS NOT NULL
+                 ORDER BY pinned_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            stmt.query_map(params![channel_id, limit_i64], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        } else if let Some(before_ts) = before {
             let mut stmt = conn.prepare(
                 "SELECT id FROM messages
                  WHERE channel_id = ?1 AND created_at < ?2
@@ -1527,6 +1678,35 @@ impl Database {
         reply_to_id: Option<&str>,
     ) -> DbResult<ChatMessage> {
         let conn = self.conn.lock();
+
+        // Enforce 1-on-1 DM blocks and re-open hidden DM threads on new messages.
+        let ch_kind: Option<String> = conn
+            .query_row(
+                "SELECT kind FROM channels WHERE id = ?1",
+                params![channel_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if ch_kind.as_deref() == Some("dm") {
+            let peer_id: Option<String> = conn
+                .query_row(
+                    "SELECT user_id FROM dm_participants WHERE channel_id = ?1 AND user_id != ?2 LIMIT 1",
+                    params![channel_id, author_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(pid) = peer_id
+                && is_blocked_between(&conn, author_id, &pid)?
+            {
+                return Err(DbError::Forbidden(
+                    "Cannot send messages to this user",
+                ));
+            }
+            let _ = conn.execute(
+                "UPDATE dm_participants SET hidden_at = NULL WHERE channel_id = ?1",
+                params![channel_id],
+            );
+        }
 
         if let Some(cid) = clip_id {
             let squad_id: String = conn
@@ -1637,6 +1817,64 @@ impl Database {
         Ok(channel_id)
     }
 
+    pub fn toggle_pin_message(
+        &self,
+        message_id: &str,
+        requester_id: &str,
+    ) -> DbResult<ChatMessage> {
+        let conn = self.conn.lock();
+        let row: Option<(String, String, Option<String>, Option<i64>)> = conn
+            .query_row(
+                "SELECT m.channel_id, m.author_id, c.squad_id, m.pinned_at
+                 FROM messages m
+                 JOIN channels c ON c.id = m.channel_id
+                 WHERE m.id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((channel_id, author_id, squad_id, pinned_at)) = row else {
+            return Err(DbError::NotFound("Message not found"));
+        };
+
+        let allowed = match squad_id.as_deref() {
+            Some(sid) => {
+                let role: Option<String> = conn
+                    .query_row(
+                        "SELECT role FROM squad_members WHERE squad_id = ?1 AND user_id = ?2",
+                        params![sid, requester_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                matches!(role.as_deref(), Some("owner" | "admin"))
+                    || (role.is_some() && author_id == requester_id)
+            }
+            None => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM dm_participants WHERE channel_id = ?1 AND user_id = ?2)",
+                params![channel_id, requester_id],
+                |r| r.get(0),
+            )?,
+        };
+        if !allowed {
+            return Err(DbError::Forbidden(
+                "You don't have permission to pin this message",
+            ));
+        }
+
+        if pinned_at.is_some() {
+            conn.execute(
+                "UPDATE messages SET pinned_at = NULL, pinned_by = NULL WHERE id = ?1",
+                params![message_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE messages SET pinned_at = ?1, pinned_by = ?2 WHERE id = ?3",
+                params![now_ms(), requester_id, message_id],
+            )?;
+        }
+        get_message_with_conn(&conn, message_id, Some(requester_id))
+    }
+
     pub fn toggle_message_reaction(
         &self,
         message_id: &str,
@@ -1699,7 +1937,7 @@ impl Database {
                      ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS last_msg_at
              FROM dm_participants dp
              JOIN channels c ON c.id = dp.channel_id AND c.kind IN ('dm', 'group_dm')
-             WHERE dp.user_id = ?1
+             WHERE dp.user_id = ?1 AND dp.hidden_at IS NULL
              ORDER BY COALESCE(last_msg_at, c.created_at) DESC",
         )?;
         let rows: Vec<(String, String, String, i64, Option<String>, Option<i64>)> = stmt
@@ -1777,6 +2015,10 @@ impl Database {
             .optional()?;
 
         let channel_id = if let Some(cid) = existing_channel_id {
+            tx.execute(
+                "UPDATE dm_participants SET hidden_at = NULL WHERE channel_id = ?1 AND user_id = ?2",
+                params![cid, user_id],
+            )?;
             cid
         } else {
             let cid = Uuid::new_v4().to_string();
@@ -1821,6 +2063,33 @@ impl Database {
         })
     }
 
+    /// Hides a 1-on-1 DM from the requester's DM list (reopens automatically on new messages or reopening).
+    /// Returns `Ok(true)` if closed as 1-on-1 DM, or `Ok(false)` if this channel is a group DM.
+    pub fn close_dm(&self, channel_id: &str, user_id: &str) -> DbResult<bool> {
+        let conn = self.conn.lock();
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT c.kind
+                 FROM channels c
+                 JOIN dm_participants dp ON dp.channel_id = c.id AND dp.user_id = ?2
+                 WHERE c.id = ?1",
+                params![channel_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(kind) = kind else {
+            return Err(DbError::NotFound("Direct message not found"));
+        };
+        if kind == "group_dm" {
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE dm_participants SET hidden_at = ?1 WHERE channel_id = ?2 AND user_id = ?3",
+            params![now_ms(), channel_id, user_id],
+        )?;
+        Ok(true)
+    }
+
     pub fn create_group_dm(
         &self,
         creator_id: &str,
@@ -1838,6 +2107,9 @@ impl Database {
             }
             let u = find_user_by_handle(&tx, uname)?
                 .ok_or_else(|| DbError::BadRequest(format!("No user found named @{uname}")))?;
+            if u.id != creator_id && is_blocked_between(&tx, creator_id, &u.id)? {
+                return Err(DbError::Forbidden("Unable to add this user to a group chat"));
+            }
             if !member_ids.contains(&u.id) {
                 member_ids.push(u.id);
             }
@@ -1961,6 +2233,9 @@ impl Database {
         }
         let target = find_user_by_handle(&tx, target_username)?
             .ok_or(DbError::NotFound("No user found with that username"))?;
+        if is_blocked_between(&tx, requester_id, &target.id)? {
+            return Err(DbError::Forbidden("Unable to add this user to the group"));
+        }
         tx.execute(
             "INSERT OR IGNORE INTO dm_participants (channel_id, user_id) VALUES (?1, ?2)",
             params![channel_id, target.id],
@@ -2116,6 +2391,9 @@ impl Database {
         if target.id == requester.id {
             return Err(DbError::BadRequest("You cannot add yourself as a friend".into()));
         }
+        if is_blocked_between(&tx, &requester.id, &target.id)? {
+            return Err(DbError::Forbidden("Unable to send friend request"));
+        }
 
         let (a, b) = canonical_pair(&requester.id, &target.id);
         let existing: Option<(String, String, i64)> = tx
@@ -2269,6 +2547,9 @@ impl Database {
 
         let target = find_user_by_handle(&tx, target_username)?
             .ok_or(DbError::NotFound("No user found with that username"))?;
+        if is_blocked_between(&tx, inviter_id, &target.id)? {
+            return Err(DbError::Forbidden("Unable to invite this user"));
+        }
 
         let now = now_ms();
         let inserted = tx.execute(
@@ -2280,6 +2561,96 @@ impl Database {
         tx.commit()?;
         Ok((squad, target, inserted > 0))
     }
+
+    // ---- Blocking ----
+
+    pub fn has_blocked(&self, blocker_id: &str, blocked_id: &str) -> DbResult<bool> {
+        let conn = self.conn.lock();
+        has_blocked_with_conn(&conn, blocker_id, blocked_id)
+    }
+
+    pub fn list_blocked_users(&self, user_id: &str) -> DbResult<Vec<UserPublic>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.username, u.display_name, u.password_hash, u.avatar_color, u.created_at,
+                    u.avatar_ext, u.avatar_updated_at
+             FROM blocked_users b
+             JOIN users u ON u.id = b.blocked_id
+             WHERE b.blocker_id = ?1
+             ORDER BY b.created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], row_to_user)?
+            .collect::<std::result::Result<Vec<UserRow>, _>>()?;
+        Ok(rows.into_iter().map(|u| u.into_public(false)).collect())
+    }
+
+    /// Blocks a user and removes any existing friendship/request between them.
+    /// Returns `(blocked_user_public, removed_friendship)`.
+    pub fn block_user(&self, blocker_id: &str, target_user_id: &str) -> DbResult<(UserPublic, bool)> {
+        if blocker_id == target_user_id {
+            return Err(DbError::BadRequest("You cannot block yourself".into()));
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let target = tx
+            .query_row(
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
+                 FROM users WHERE id = ?1",
+                params![target_user_id],
+                row_to_user,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("User not found"))?;
+
+        tx.execute(
+            "INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![blocker_id, target_user_id, now_ms()],
+        )?;
+
+        let (a, b) = canonical_pair(blocker_id, target_user_id);
+        let removed = tx.execute(
+            "DELETE FROM friendships WHERE user_a = ?1 AND user_b = ?2",
+            params![a, b],
+        )?;
+
+        tx.commit()?;
+        Ok((target.into_public(false), removed > 0))
+    }
+
+    pub fn unblock_user(&self, blocker_id: &str, target_user_id: &str) -> DbResult<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute(
+            "DELETE FROM blocked_users WHERE blocker_id = ?1 AND blocked_id = ?2",
+            params![blocker_id, target_user_id],
+        )?;
+        Ok(deleted > 0)
+    }
+}
+
+fn has_blocked_with_conn(conn: &Connection, blocker_id: &str, blocked_id: &str) -> DbResult<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM blocked_users WHERE blocker_id = ?1 AND blocked_id = ?2)",
+        params![blocker_id, blocked_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+fn is_blocked_between(conn: &Connection, a: &str, b: &str) -> DbResult<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM blocked_users
+            WHERE (blocker_id = ?1 AND blocked_id = ?2)
+               OR (blocker_id = ?2 AND blocked_id = ?1)
+        )",
+        params![a, b],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
 }
 
 fn canonical_pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
@@ -2673,6 +3044,7 @@ fn get_message_with_conn(
         created_at,
         edited_at,
         reply_to_id,
+        pinned,
     ): (
         String,
         String,
@@ -2686,11 +3058,13 @@ fn get_message_with_conn(
         i64,
         Option<i64>,
         Option<String>,
+        bool,
     ) = conn
         .query_row(
             "SELECT m.id, m.channel_id, m.author_id, u.display_name, u.avatar_color,
                     u.avatar_ext, u.avatar_updated_at,
-                    m.content, m.clip_id, m.attachment_id, m.created_at, m.edited_at, m.reply_to_id
+                    m.content, m.clip_id, m.attachment_id, m.created_at, m.edited_at,
+                    m.reply_to_id, m.pinned_at
              FROM messages m
              JOIN users u ON u.id = m.author_id
              WHERE m.id = ?1",
@@ -2701,6 +3075,7 @@ fn get_message_with_conn(
                 let avatar_updated_at: Option<i64> = r.get(6)?;
                 let author_avatar_url =
                     make_avatar_url(&author_id, avatar_ext.as_deref(), avatar_updated_at);
+                let pinned_at: Option<i64> = r.get(13)?;
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -2714,6 +3089,7 @@ fn get_message_with_conn(
                     r.get(10)?,
                     r.get(11)?,
                     r.get(12)?,
+                    pinned_at.is_some(),
                 ))
             },
         )
@@ -2796,5 +3172,6 @@ fn get_message_with_conn(
         reply_to_author,
         reply_to_preview,
         reactions,
+        pinned,
     })
 }

@@ -41,6 +41,9 @@ pub enum ClientEvent {
         deafened: bool,
         speaking: bool,
     },
+    UpdatePresence {
+        status: String,
+    },
     Ping {
         ts: i64,
     },
@@ -86,12 +89,17 @@ pub enum ServerEvent {
     SquadUpdated {
         squad: Squad,
     },
+    SquadRemoved {
+        squad_id: String,
+    },
     GroupUpdated {
         conversation: DmConversation,
     },
     PresenceUpdated {
         user_id: String,
         online: bool,
+        #[serde(default)]
+        status: Option<String>,
     },
     UserUpdated {
         user: UserPublic,
