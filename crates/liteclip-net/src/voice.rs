@@ -13,10 +13,10 @@ use tracing::{debug, info, warn};
 
 use crate::client::WsHandle;
 use crate::dsp::{
-    ActiveChannelDownmixer, AutomaticGainControl, HighPassFilter, JitterBuffer, JitterPop,
-    OPUS_FRAME_SAMPLES, OpusVoiceDecoder, OpusVoiceEncoder, SimpleResampler, VOICE_SAMPLE_RATE,
-    VoiceActivityDetector, VoiceNoiseSuppressor, apply_gain_in_place, compute_rms_and_db,
-    soft_limit,
+    AEC_FRAME_SAMPLES, AcousticEchoCanceller, ActiveChannelDownmixer, AutomaticGainControl,
+    HighPassFilter, JitterBuffer, JitterPop, OPUS_FRAME_SAMPLES, OpusVoiceDecoder,
+    OpusVoiceEncoder, SimpleResampler, VOICE_SAMPLE_RATE, VoiceActivityDetector,
+    VoiceNoiseSuppressor, apply_gain_in_place, compute_rms_and_db, soft_limit,
 };
 
 /// Callback receiving every decoded 20ms remote speaker frame `(speaker_name, pcm_48k_mono_960, qpc_now)`
@@ -38,6 +38,7 @@ pub enum VoiceTransportMode {
 #[derive(Debug, Clone)]
 pub struct VoiceSettings {
     pub noise_suppression: bool,
+    pub echo_cancellation: bool,
     pub auto_gain_control: bool,
     pub input_gain: f32,
     pub vad_threshold_db: f32,
@@ -54,6 +55,7 @@ impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
             noise_suppression: true,
+            echo_cancellation: true,
             auto_gain_control: true,
             input_gain: 1.0,
             vad_threshold_db: -50.0,
@@ -267,6 +269,7 @@ struct VoiceShared {
     peers: Mutex<PeersState>,
     rx_pipelines: Mutex<HashMap<u32, SpeakerRxPipeline>>,
     playback_ring: Mutex<VecDeque<i16>>,
+    aec_render_ring: Mutex<VecDeque<[f32; AEC_FRAME_SAMPLES]>>,
     my_speaker_id: Mutex<u32>,
     channel_id: Mutex<Option<String>>,
     ws_handle: Mutex<Option<WsHandle>>,
@@ -305,6 +308,7 @@ impl VoiceEngine {
                 peers: Mutex::new(PeersState::default()),
                 rx_pipelines: Mutex::new(HashMap::new()),
                 playback_ring: Mutex::new(VecDeque::with_capacity(OPUS_FRAME_SAMPLES * 6)),
+                aec_render_ring: Mutex::new(VecDeque::with_capacity(48)),
                 my_speaker_id: Mutex::new(0),
                 channel_id: Mutex::new(None),
                 ws_handle: Mutex::new(None),
@@ -591,6 +595,10 @@ impl VoiceEngine {
 
     pub fn set_noise_suppression(&self, enabled: bool) {
         self.shared.settings.lock().noise_suppression = enabled;
+    }
+
+    pub fn set_echo_cancellation(&self, enabled: bool) {
+        self.shared.settings.lock().echo_cancellation = enabled;
     }
 
     pub fn set_auto_gain_control(&self, enabled: bool) {
@@ -913,6 +921,7 @@ fn capture_tx_loop(
     udp_token: u64,
 ) {
     let mut hpf = HighPassFilter::default();
+    let mut aec = AcousticEchoCanceller::new();
     let mut mic_agc = AutomaticGainControl::for_mic();
     let mut suppressor = VoiceNoiseSuppressor::new();
     let init_thresh = shared.settings.lock().vad_threshold_db;
@@ -953,6 +962,23 @@ fn capture_tx_loop(
                 vad.set_threshold_db(settings.vad_threshold_db);
             }
 
+            // Always drain queued hardware speaker reference frames so AEC3 stays delay-locked
+            // with zero stale backlog (even while muted or when AEC is temporarily toggled off).
+            if let Some(ref mut aec_eng) = aec {
+                let mut drained = Vec::new();
+                {
+                    let mut q = shared.aec_render_ring.lock();
+                    while let Some(rf) = q.pop_front() {
+                        drained.push(rf);
+                    }
+                }
+                for rf in &drained {
+                    aec_eng.feed_render_10ms(rf);
+                }
+            } else {
+                shared.aec_render_ring.lock().clear();
+            }
+
             if settings.muted || settings.deafened {
                 *shared.local_meter.lock() = (false, 0.0);
                 if was_speaking {
@@ -966,8 +992,16 @@ fn capture_tx_loop(
                 continue;
             }
 
-            // 1. Remove DC offset / desk rumble before AGC & RNNoise.
-            hpf.process_in_place(&mut frame);
+            // 1. Acoustic Echo Cancellation (WebRTC AEC3) BEFORE AGC & RNNoise so adaptive
+            //    echo filters see linear, un-compressed speaker-to-mic transfer characteristics.
+            if settings.echo_cancellation
+                && let Some(ref mut aec_eng) = aec
+            {
+                aec_eng.process_capture_20ms(&mut frame);
+            } else {
+                // Remove DC offset / desk rumble when AEC3's built-in HPF isn't active.
+                hpf.process_in_place(&mut frame);
+            }
 
             // 2. Discord-style speech-aware AGC brings quiet mics up to -15.5 dBFS BEFORE RNNoise
             //    so RNNoise separates voice cleanly instead of suppressing quiet speech!
@@ -1366,6 +1400,7 @@ struct OutputPuller {
     fifo: VecDeque<i16>,
     in_scratch: Vec<i16>,
     out_scratch: Vec<i16>,
+    aec_acc: Vec<f32>,
 }
 
 impl OutputPuller {
@@ -1377,14 +1412,39 @@ impl OutputPuller {
             fifo: VecDeque::with_capacity(2048),
             in_scratch: Vec::with_capacity(1024),
             out_scratch: Vec::with_capacity(2048),
+            aec_acc: Vec::with_capacity(AEC_FRAME_SAMPLES * 2),
+        }
+    }
+
+    fn push_aec_ref(&mut self, sample_i16: i16) {
+        self.aec_acc.push(sample_i16 as f32 / 32768.0);
+        if self.aec_acc.len() >= AEC_FRAME_SAMPLES {
+            let mut block = [0.0f32; AEC_FRAME_SAMPLES];
+            block.copy_from_slice(&self.aec_acc[..AEC_FRAME_SAMPLES]);
+            self.aec_acc.drain(..AEC_FRAME_SAMPLES);
+            if let Some(mut q) = self.shared.aec_render_ring.try_lock() {
+                while q.len() >= 40 {
+                    q.pop_front();
+                }
+                q.push_back(block);
+            }
         }
     }
 
     fn fill_mono(&mut self, frames: usize) {
         if self.out_rate == VOICE_SAMPLE_RATE {
-            let mut ring = self.shared.playback_ring.lock();
-            for _ in 0..frames {
-                self.fifo.push_back(ring.pop_front().unwrap_or(0));
+            self.in_scratch.clear();
+            {
+                let mut ring = self.shared.playback_ring.lock();
+                for _ in 0..frames {
+                    let s = ring.pop_front().unwrap_or(0);
+                    self.fifo.push_back(s);
+                    self.in_scratch.push(s);
+                }
+            }
+            for i in 0..self.in_scratch.len() {
+                let s = self.in_scratch[i];
+                self.push_aec_ref(s);
             }
             return;
         }
@@ -1401,6 +1461,10 @@ impl OutputPuller {
                 for _ in 0..in_frames {
                     self.in_scratch.push(ring.pop_front().unwrap_or(0));
                 }
+            }
+            for i in 0..self.in_scratch.len() {
+                let s = self.in_scratch[i];
+                self.push_aec_ref(s);
             }
             self.out_scratch.clear();
             self.resampler

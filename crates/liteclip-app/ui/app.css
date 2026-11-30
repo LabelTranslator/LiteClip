@@ -1364,7 +1364,7 @@ label.set-row { cursor: pointer; }
   background: #000;
   border-bottom: 1px solid rgb(255 255 255 / .08);
 }
-.call-stage-peers { display: flex; align-items: center; justify-content: center; gap: 14px; flex-wrap: wrap; }
+.call-stage-peers { display: flex; align-items: center; justify-content: center; gap: 22px; flex-wrap: wrap; padding-bottom: 6px; }
 .call-peer {
   position: relative;
   display: inline-flex; flex-direction: column; align-items: center;
@@ -1394,11 +1394,19 @@ label.set-row { cursor: pointer; }
 }
 .call-peer-badge svg { width: 13px; height: 13px; }
 .call-peer-ringpill {
-  position: absolute; left: 50%; bottom: -6px; transform: translateX(-50%); z-index: 2;
-  padding: 1px 7px; border-radius: 999px;
-  background: #1b1d24; border: 1px solid rgb(255 255 255 / .14);
-  font-size: 11px; font-weight: 600; color: var(--text-2); white-space: nowrap;
+  position: absolute; left: 50%; bottom: -8px; transform: translateX(-50%); z-index: 2;
+  padding: 2px 8px; border-radius: 999px;
+  background: #1b1d24; border: 1px solid rgb(255 255 255 / .16);
+  font-size: 11px; font-weight: 600; color: #fff; white-space: nowrap;
 }
+.call-decline-big {
+  height: 44px; padding: 0 20px; border-radius: 14px; font-size: 13.5px; font-weight: 600;
+  background: #da373c; color: #fff; border: 1px solid transparent;
+  box-shadow: 0 8px 24px rgb(0 0 0 / .45);
+  transition: background var(--t), transform 100ms;
+}
+.call-decline-big:hover { background: #ef4449; }
+.call-decline-big:active { transform: scale(.97); }
 .call-peer-tip {
   position: absolute; left: 50%; top: calc(100% + 7px); transform: translateX(-50%); z-index: 6;
   padding: 3px 9px; border-radius: 7px;

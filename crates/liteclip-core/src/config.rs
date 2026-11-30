@@ -150,6 +150,7 @@ pub struct Config {
     pub auth_token: String,
     pub username: String,
     pub voice_noise_suppression: bool,
+    pub voice_echo_cancellation: bool,
     pub voice_auto_gain: bool,
     pub voice_input_gain: f32,
     pub voice_vad_threshold_db: f32,
@@ -194,6 +195,7 @@ impl Default for Config {
             auth_token: String::new(),
             username: String::new(),
             voice_noise_suppression: true,
+            voice_echo_cancellation: true,
             voice_auto_gain: true,
             voice_input_gain: 1.0,
             voice_vad_threshold_db: -50.0,
@@ -407,6 +409,7 @@ impl Config {
                 "authtoken" => cfg.auth_token = v.to_string(),
                 "username" => cfg.username = v.to_string(),
                 "voicenoisesuppression" => cfg.voice_noise_suppression = parse_bool(),
+                "voiceechocancellation" => cfg.voice_echo_cancellation = parse_bool(),
                 "voiceautogain" => cfg.voice_auto_gain = parse_bool(),
                 "voiceinputgain" => {
                     if let Ok(f) = v.parse::<f32>() {
@@ -512,6 +515,10 @@ impl Config {
         s.push_str(&format!(
             "voiceNoiseSuppression={}\n",
             self.voice_noise_suppression
+        ));
+        s.push_str(&format!(
+            "voiceEchoCancellation={}\n",
+            self.voice_echo_cancellation
         ));
         s.push_str(&format!("voiceAutoGain={}\n", self.voice_auto_gain));
         s.push_str(&format!("voiceInputGain={}\n", self.voice_input_gain));

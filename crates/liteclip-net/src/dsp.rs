@@ -9,6 +9,8 @@ pub const VOICE_SAMPLE_RATE: u32 = 48_000;
 
 /// Opus 20ms mono frame length at 48 kHz.
 pub const OPUS_FRAME_SAMPLES: usize = 960;
+/// 10 ms at 48 kHz mono (WebRTC AEC3 & RNNoise frame length).
+pub const AEC_FRAME_SAMPLES: usize = 480;
 
 /// RNNoise 10ms mono frame length at 48 kHz.
 pub const RNNOISE_FRAME_SAMPLES: usize = 480;
@@ -827,6 +829,58 @@ impl JitterBuffer {
     }
 }
 
+/// Pure-Rust WebRTC AEC3 Acoustic Echo Canceller (`aec3` crate), configured for 48 kHz mono VoIP.
+/// Cancels speaker-to-mic acoustic echo BEFORE AGC and RNNoise without altering voice loudness.
+pub struct AcousticEchoCanceller {
+    pipeline: aec3::pipelines::linear::LinearPipeline,
+    in_buf: [f32; AEC_FRAME_SAMPLES],
+    out_buf: [f32; AEC_FRAME_SAMPLES],
+}
+
+impl AcousticEchoCanceller {
+    pub fn new() -> Option<Self> {
+        let fmt = aec3::nodes::audio::AudioFormat::ten_ms(VOICE_SAMPLE_RATE, 1);
+        let pipeline = aec3::pipelines::linear::builder(fmt, fmt)
+            .enable_high_pass_filter(true)
+            .enable_noise_suppression(false)
+            .enable_gain_controller2(false)
+            .enable_post_filter(false)
+            .initial_delay_ms(30)
+            .build()
+            .ok()?;
+        Some(Self {
+            pipeline,
+            in_buf: [0.0; AEC_FRAME_SAMPLES],
+            out_buf: [0.0; AEC_FRAME_SAMPLES],
+        })
+    }
+
+    /// Feed a 10 ms (`480` samples @ 48 kHz mono, `[-1.0, 1.0]`) far-end speaker reference frame.
+    pub fn feed_render_10ms(&mut self, render_480: &[f32; AEC_FRAME_SAMPLES]) {
+        let _ = self.pipeline.handle_render_frame(render_480);
+    }
+
+    /// Process a 20 ms (`960` samples @ 48 kHz mono) microphone capture frame in place as two 10 ms blocks.
+    pub fn process_capture_20ms(&mut self, frame: &mut [i16; OPUS_FRAME_SAMPLES]) {
+        for half in 0..2 {
+            let off = half * AEC_FRAME_SAMPLES;
+            for i in 0..AEC_FRAME_SAMPLES {
+                self.in_buf[i] = frame[off + i] as f32 / 32768.0;
+            }
+            if let Ok(true) = self
+                .pipeline
+                .process_capture_frame(&self.in_buf, &mut self.out_buf)
+            {
+                for i in 0..AEC_FRAME_SAMPLES {
+                    let s = self.out_buf[i].clamp(-1.0, 1.0);
+                    frame[off + i] =
+                        (s * 32767.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,6 +1180,64 @@ mod tests {
         assert!(
             peak > 0.45,
             "single-channel stereo mic must preserve full level (>0.45), not halve to 0.25; got {peak}"
+        );
+    }
+
+    #[test]
+    fn aec3_cancels_delayed_speaker_echo_from_mic_capture() {
+        let mut aec = AcousticEchoCanceller::new().expect("AEC3 pipeline builds cleanly");
+        // Simulate 2.4 seconds of broadband speech-like far-end speaker signal leaking into mic after 40ms (4x10ms)
+        let delay_frames = 4usize;
+        let total_20ms_frames = 120usize;
+        let mut render_history: Vec<[f32; AEC_FRAME_SAMPLES]> = Vec::new();
+        let mut rng_state: u32 = 0x1234_5678;
+        let mut next_sample = || -> f32 {
+            // xorshift32 broadband pseudo-speech signal
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 17;
+            rng_state ^= rng_state << 5;
+            let u = (rng_state as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            u * 0.45
+        };
+
+        let mut in_power_tail = 0.0f64;
+        let mut out_power_tail = 0.0f64;
+        for f_idx in 0..total_20ms_frames {
+            let mut mic = [0i16; OPUS_FRAME_SAMPLES];
+            for half in 0..2 {
+                let mut r = [0.0f32; AEC_FRAME_SAMPLES];
+                for s in &mut r {
+                    *s = next_sample();
+                }
+                aec.feed_render_10ms(&r);
+                render_history.push(r);
+
+                let h_idx = render_history.len().saturating_sub(1);
+                if h_idx >= delay_frames {
+                    let echo_src = &render_history[h_idx - delay_frames];
+                    for i in 0..AEC_FRAME_SAMPLES {
+                        let e = (echo_src[i] * 0.55).clamp(-1.0, 1.0);
+                        mic[half * AEC_FRAME_SAMPLES + i] = (e * 32767.0) as i16;
+                    }
+                }
+            }
+
+            let raw = mic;
+            aec.process_capture_20ms(&mut mic);
+
+            // Measure echo reduction after adaptive filter converges (last 40 frames = 800ms)
+            if f_idx >= 80 {
+                for i in 0..OPUS_FRAME_SAMPLES {
+                    in_power_tail += (raw[i] as f64).powi(2);
+                    out_power_tail += (mic[i] as f64).powi(2);
+                }
+            }
+        }
+
+        let erle_db = 10.0 * (in_power_tail / out_power_tail.max(1.0)).log10();
+        assert!(
+            erle_db >= 12.0,
+            "expected AEC3 to suppress delayed speaker echo by >= 12 dB, got {erle_db:.1} dB"
         );
     }
 }

@@ -3,12 +3,13 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use liteclip_protocol::{
-    Album, AuthResponse, Channel, ChannelKind, ChatMessage, ClientEvent, ClipComment,
-    CreateAlbumRequest, CreateChannelRequest, CreateCommentRequest, CreateDmRequest,
-    CreateSquadRequest, DmConversation, HealthResponse, JoinSquadRequest, LoginRequest,
-    MessageAttachment, PROTOCOL_VERSION, ReactionSummary, RegisterRequest, SendMessageRequest,
-    ServerEvent, Squad, SquadClip, SquadDetail, ToggleReactionRequest, UpdateAlbumRequest,
-    UpdateProfileRequest, UserPublic, VoicePacket, VoicePacketKind,
+    AddFriendRequest, Album, AuthResponse, Channel, ChannelKind, ChatMessage, ClientEvent,
+    ClipComment, CreateAlbumRequest, CreateChannelRequest, CreateCommentRequest, CreateDmRequest,
+    CreateSquadRequest, DmConversation, FriendEntry, FriendStatus, HealthResponse,
+    JoinSquadRequest, LoginRequest, MessageAttachment, PROTOCOL_VERSION, ReactionSummary,
+    RegisterRequest, SendMessageRequest, ServerEvent, Squad, SquadClip, SquadDetail,
+    ToggleReactionRequest, UpdateAlbumRequest, UpdateProfileRequest, UserPublic, VoicePacket,
+    VoicePacketKind,
 };
 use liteclip_server::{RunningServer, ServerConfig, start_server};
 use reqwest::header::{AUTHORIZATION, RANGE};
@@ -2143,5 +2144,47 @@ async fn avatar_upload_fetch_ws_broadcast_and_delete() {
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 
     let _ = bob_ws.close(None).await;
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_10_add_friend_and_dm_by_display_name_or_at_handle() {
+    let h = TestHarness::start().await;
+    let alice = h.register("alice_u", "pass1234", Some("Alice Wonder")).await;
+    let bob = h.register("bob_u", "pass1234", Some("Oli Pro")).await;
+
+    // Add friend using display name (case-insensitive)
+    let fr: FriendEntry = h
+        .client
+        .post(format!("{}/api/friends/request", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&AddFriendRequest {
+            username: "oli pro".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fr.user.id, bob.user.id);
+    assert_eq!(fr.status, FriendStatus::PendingOutgoing);
+
+    // Start DM using @username handle
+    let dm: DmConversation = h
+        .client
+        .post(format!("{}/api/dms", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&CreateDmRequest {
+            username: "@BOB_U".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dm.peer.id, bob.user.id);
+
     h.server.shutdown().await;
 }

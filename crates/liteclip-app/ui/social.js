@@ -49,6 +49,8 @@
     friends: [],
     searchUsers: [],
     friendSearchText: '',
+    friendSearchTimer: 0,
+    friendSearchReq: 0,
     showMembers: true,
 
     // Rich chat transient state
@@ -62,6 +64,8 @@
     voice: { connected: false, channelId: null, channelLabel: null, muted: false, deafened: false, speaking: false, pingMs: 0, peers: [], rooms: [] },
     peerVolumes: new Map(), // userId -> { volume: 0..3, muted: bool }
     incomingCall: null, // { channel_id, channel_name, is_group, caller }
+    incomingCallAt: 0,
+    incomingCallSawParticipants: false,
     callStartedAt: new Map(), // channelId -> { by, ts }
     ringTimer: 0,
     ringStopTimer: 0,
@@ -174,9 +178,11 @@
     await loadAudioDevices();
     const s = S.state?.settings || {};
     const agc = s.voiceAutoGain !== false;
+    const aec = s.voiceEchoCancellation !== false;
     const ns = s.voiceNoiseSuppression !== false;
     const curIn = s.voiceInputDevice || '';
     openMenu([
+      { label: 'Echo Cancellation (WebRTC AEC3)', checked: aec, run: () => call('setVoiceQuick', { echoCancellation: !aec }).catch(err => toast(err.message, 'error')) },
       { label: 'Auto Gain Control (Discord loudness)', checked: agc, run: () => call('setVoiceQuick', { autoGain: !agc }).catch(err => toast(err.message, 'error')) },
       { label: 'AI Noise Suppression (RNNoise)', checked: ns, run: () => call('setVoiceQuick', { noiseSuppression: !ns }).catch(err => toast(err.message, 'error')) },
       '-',
@@ -313,23 +319,73 @@
     } catch {}
   }
 
+  function isViewingIncomingCallDm(chId) {
+    return S.view === 'squads' && SO.space === 'home' && SO.homeSection === 'dm' && SO.activeDm?.channel_id === chId;
+  }
+
+  async function focusIncomingCallDm(callInfo) {
+    if (!callInfo?.channel_id) return;
+    let dm = SO.dms.find(d => d.channel_id === callInfo.channel_id);
+    if (!dm) {
+      // Synthesize immediately so the caller's DM pops open with 0ms delay, then refresh from server.
+      const caller = callInfo.caller || { id: '', username: 'caller', display_name: callInfo.channel_name || 'Incoming Call', avatar_color: '#e5484d', online: true };
+      dm = {
+        channel_id: callInfo.channel_id,
+        peer: caller,
+        is_group: !!callInfo.is_group,
+        name: callInfo.is_group ? (callInfo.channel_name || 'Group Call') : null,
+        members: SO.user ? [SO.user, caller] : [caller],
+        last_message: null,
+        last_message_at: Date.now(),
+      };
+      upsertDm(dm);
+      call('listDms').then(dms => {
+        if (!Array.isArray(dms)) return;
+        SO.dms = dms;
+        const fresh = SO.dms.find(d => d.channel_id === callInfo.channel_id);
+        if (fresh && SO.activeDm?.channel_id === callInfo.channel_id) {
+          SO.activeDm = fresh;
+          renderAllSocial();
+        }
+      }).catch(() => {});
+    }
+    SO.space = 'home';
+    SO.homeSection = 'dm';
+    SO.activeDm = dm;
+    SO.activeChannelId = dm.channel_id;
+    SO.replyTo = SO.editingMsg = null;
+    SO.unread.delete(dm.channel_id);
+    show('squads');
+    renderAllSocial();
+    loadChannelMessages(dm.channel_id);
+  }
+
   function startRinging(callInfo) {
     if (!callInfo || (SO.voice.connected && SO.voice.channelId === callInfo.channel_id)) return;
     stopRinging();
     SO.incomingCall = callInfo;
-    if (callInfo.channel_id && !SO.callStartedAt.has(callInfo.channel_id)) {
+    SO.incomingCallAt = Date.now();
+    SO.incomingCallSawParticipants = voiceParticipantsFor(callInfo.channel_id).length > 0;
+    if (callInfo.channel_id) {
       SO.callStartedAt.set(callInfo.channel_id, {
         by: callInfo.caller?.display_name || callInfo.caller?.username || 'Someone',
         ts: Date.now(),
       });
     }
+    // Pop straight to the caller's DM / Group Chat unless user is on Do Not Disturb (just like Discord).
+    if (SO.status !== 'dnd') {
+      focusIncomingCallDm(callInfo);
+    }
     renderIncomingCall();
-    // Native app plays ringtone via Rust CallTonePlayer (works even from tray); browser preview uses WebAudio.
+    // Native app plays ElevenLabs ringtone via Rust CallTonePlayer (works even from tray); browser preview uses WebAudio.
     if (!isNative) {
       playRingTone();
       SO.ringTimer = setInterval(playRingTone, 3200);
     }
-    SO.ringStopTimer = setTimeout(stopRinging, 28000);
+    SO.ringStopTimer = setTimeout(() => {
+      stopRinging();
+      if (S.view === 'squads') renderSquadsView();
+    }, 28000);
   }
 
   function stopRinging() {
@@ -337,6 +393,8 @@
     clearTimeout(SO.ringStopTimer);
     SO.ringTimer = SO.ringStopTimer = 0;
     SO.incomingCall = null;
+    SO.incomingCallAt = 0;
+    SO.incomingCallSawParticipants = false;
     if (E.callRing) E.callRing.hidden = true;
   }
 
@@ -344,8 +402,10 @@
     const box = E.callRing;
     if (!box) return;
     const c = SO.incomingCall;
-    box.hidden = !c;
-    if (!c) return;
+    // When already looking at the caller's DM, the Discord Call Tray itself shows both avatars + Join/Decline!
+    const hideFloating = !c || isViewingIncomingCallDm(c.channel_id);
+    box.hidden = hideFloating;
+    if (hideFloating) return;
     const caller = c.caller || {};
     const title = c.is_group ? (c.channel_name || 'Group Call') : (caller.display_name || caller.username || 'Incoming Call');
     const sub = c.is_group ? `${caller.display_name || caller.username} started a group call` : 'Incoming Call…';
@@ -368,28 +428,20 @@
       const chId = c.channel_id;
       stopRinging();
       call('declineCall', { channelId: chId }).catch(() => {});
+      if (S.view === 'squads') renderSquadsView();
     });
-    $('#ringAnswer', box).addEventListener('click', async () => {
-      const info = c;
-      stopRinging();
-      try {
-        const vs = await call('joinVoice', { channelId: info.channel_id, label: info.is_group ? info.channel_name : `DM · ${title}` });
-        applyVoiceState(vs);
-        const dms = await call('listDms').catch(() => SO.dms);
-        SO.dms = dms || SO.dms;
-        const found = SO.dms.find(d => d.channel_id === info.channel_id);
-        SO.space = 'home';
-        if (found) {
-          SO.homeSection = 'dm';
-          SO.activeDm = found;
-          SO.activeChannelId = found.channel_id;
-          SO.unread.delete(found.channel_id);
-          loadChannelMessages(found.channel_id);
-        }
-        show('squads');
-        renderSquadsView();
-      } catch (e) { toast(e.message, 'error'); }
-    });
+    $('#ringAnswer', box).addEventListener('click', () => answerIncomingCall(c));
+  }
+
+  async function answerIncomingCall(info) {
+    if (!info) return;
+    const title = info.is_group ? (info.channel_name || 'Group Call') : (info.caller?.display_name || info.caller?.username || 'Voice Call');
+    stopRinging();
+    try {
+      const vs = await call('joinVoice', { channelId: info.channel_id, label: info.is_group ? title : `DM · ${title}` });
+      applyVoiceState(vs);
+      await focusIncomingCallDm(info);
+    } catch (e) { toast(e.message, 'error'); }
   }
 
   /* ============================================================
@@ -696,6 +748,7 @@
     renderServerStrip();
     renderContextRail();
     renderSquadStage();
+    renderIncomingCall();
   }
 
   /* Column 1: Server Strip */
@@ -760,7 +813,7 @@
         <span class="sq-rail-title">Home</span>
         <button class="icon-btn sm" id="railNewDmBtn" title="New DM or Group Chat" aria-label="New DM or Group Chat">${icon('plus')}</button>
       `;
-      $('#railNewDmBtn', top).addEventListener('click', openNewDmOrGroupModal);
+      $('#railNewDmBtn', top).addEventListener('click', () => openNewDmOrGroupModal());
 
       const incomingFr = SO.friends.filter(f => f.status === 'pending_incoming').length;
       const onlineFr = SO.friends.filter(f => f.status === 'accepted' && f.user.online).length;
@@ -1098,6 +1151,33 @@
   /* ============================================================
      Friends Stage (Online / All / Pending / Add Friend tabs)
      ============================================================ */
+  function renderFriendSearchResultsHtml(query, searching = false) {
+    const q = String(query || '').trim().replace(/^@/, '');
+    if (!q) return '';
+    if (searching) return `<section class="set-group"><h2>Searching…</h2></section>`;
+    if (!SO.searchUsers.length) {
+      return `<section class="set-group"><h2>Matching accounts</h2><div class="set-card"><div class="friend-row"><div class="friend-info"><b>No user found for “${esc(q)}”</b><span>Ask your friend for their exact @username on LiteClip.</span></div></div></div></section>`;
+    }
+    return `<section class="set-group"><h2>Matching accounts</h2><div class="set-card">
+      ${SO.searchUsers.map(u => {
+        const existing = SO.friends.find(f => f.user.id === u.id);
+        let actionHtml = `<button class="btn btn-primary" data-fr-add="${esc(u.username)}">${icon('userPlus')}Add friend</button>`;
+        if (existing?.status === 'accepted') {
+          actionHtml = `<button class="btn" data-fr-dm="${esc(u.username)}">${icon('chat')}Message</button><button class="btn" data-fr-call="${esc(u.username)}">${icon('phone')}Call</button>`;
+        } else if (existing?.status === 'pending_incoming') {
+          actionHtml = `<button class="btn btn-success" data-fr-accept="${esc(u.id)}">${icon('check')}Accept</button>`;
+        } else if (existing?.status === 'pending_outgoing') {
+          actionHtml = `<span class="muted" style="font-size:12px">Request sent</span>`;
+        }
+        return `<div class="friend-row">
+          <span class="acct-av" style="background:${avatarColor(u.avatar_color)}">${avatarInner(u.display_name || u.username, u.avatar_url)}</span>
+          <div class="friend-info"><b>${esc(u.display_name || u.username)}</b><span>@${esc(u.username)}</span></div>
+          <div class="friend-actions">${actionHtml}</div>
+        </div>`;
+      }).join('')}
+    </div></section>`;
+  }
+
   function renderFriendsStage(stage) {
     const accepted = SO.friends.filter(f => f.status === 'accepted');
     const online = accepted.filter(f => f.user.online);
@@ -1112,19 +1192,11 @@
           <div style="font-size:15px;font-weight:650">Add a friend by @username</div>
           <div style="font-size:12.5px;color:var(--text-2)">Friends can message you, create group chats, share clips, and hop into voice calls instantly.</div>
           <form class="fr-add-row" id="frAddForm">
-            <input class="field" id="frAddInput" type="search" value="${esc(SO.friendSearchText)}" placeholder="Enter @username…" spellcheck="false" autocomplete="off" autofocus>
-            <button class="btn btn-primary" type="submit">${icon('userPlus')}Send Request</button>
+            <input class="field" id="frAddInput" type="search" value="${esc(SO.friendSearchText)}" placeholder="Enter @username or display name…" spellcheck="false" autocomplete="off" autofocus>
+            <button class="btn btn-primary" id="frAddSubmit" type="submit">${icon('userPlus')}Send Request</button>
           </form>
         </div>
-        ${SO.searchUsers.length ? `<section class="set-group"><h2>Matching accounts</h2><div class="set-card">
-          ${SO.searchUsers.map(u => `
-            <div class="friend-row">
-              <span class="acct-av" style="background:${avatarColor(u.avatar_color)}">${avatarInner(u.display_name || u.username, u.avatar_url)}</span>
-              <div class="friend-info"><b>${esc(u.display_name || u.username)}</b><span>@${esc(u.username)}</span></div>
-              <div class="friend-actions"><button class="btn btn-primary" data-fr-add="${esc(u.username)}">${icon('userPlus')}Add friend</button></div>
-            </div>
-          `).join('')}
-        </div></section>` : ''}
+        <div id="frSearchResults">${renderFriendSearchResultsHtml(SO.friendSearchText, false)}</div>
       `;
     } else if (SO.friendsTab === 'pending') {
       if (incoming.length) {
@@ -1208,53 +1280,74 @@
     for (const tab of $$('[data-fr-tab]', stage)) {
       tab.addEventListener('click', () => { SO.friendsTab = tab.dataset.frTab; renderFriendsStage(stage); });
     }
-    $('#frNewGroupBtn', stage)?.addEventListener('click', openNewDmOrGroupModal);
+    $('#frNewGroupBtn', stage)?.addEventListener('click', () => openNewDmOrGroupModal());
     $('#frRefreshBtn', stage)?.addEventListener('click', loadSocialData);
 
-    let searchTimer = 0;
     const addInp = $('#frAddInput', stage);
+    const resultsBox = $('#frSearchResults', stage);
     addInp?.addEventListener('input', () => {
       SO.friendSearchText = addInp.value;
       const q = addInp.value.trim().replace(/^@/, '');
-      clearTimeout(searchTimer);
-      if (!q) { SO.searchUsers = []; renderFriendsStage(stage); return; }
-      searchTimer = setTimeout(async () => {
+      clearTimeout(SO.friendSearchTimer);
+      const reqId = ++SO.friendSearchReq;
+      if (!q) {
+        SO.searchUsers = [];
+        if (resultsBox) resultsBox.innerHTML = '';
+        return;
+      }
+      if (resultsBox) resultsBox.innerHTML = renderFriendSearchResultsHtml(q, true);
+      SO.friendSearchTimer = setTimeout(async () => {
         try {
           const res = await call('searchUsers', { query: q });
+          if (reqId !== SO.friendSearchReq) return;
           SO.searchUsers = (res || []).filter(u => u.id !== SO.user?.id);
-          renderFriendsStage(stage);
-          const inp2 = $('#frAddInput', stage);
-          if (inp2) { inp2.focus(); inp2.setSelectionRange(inp2.value.length, inp2.value.length); }
-        } catch {}
-      }, 220);
+          const box = $('#frSearchResults', stage);
+          if (box) box.innerHTML = renderFriendSearchResultsHtml(q, false);
+        } catch (err) {
+          if (reqId !== SO.friendSearchReq) return;
+          toast(err.message, 'error');
+        }
+      }, 200);
     });
     $('#frAddForm', stage)?.addEventListener('submit', async e => {
       e.preventDefault();
+      clearTimeout(SO.friendSearchTimer);
+      SO.friendSearchReq++;
       const u = (addInp?.value || '').trim().replace(/^@/, '');
-      if (!u) return;
+      if (!u) { toast('Enter a username first', 'error'); return; }
+      const subBtn = $('#frAddSubmit', stage);
+      if (subBtn) subBtn.disabled = true;
       try {
         const entry = await call('sendFriendRequest', { username: u });
         upsertFriend(entry);
         SO.friendSearchText = '';
         SO.searchUsers = [];
-        SO.friendsTab = 'pending';
+        SO.friendsTab = entry.status === 'accepted' ? 'all' : 'pending';
         renderAllSocial();
-        toast(`Friend request sent to @${u}`, 'success');
-      } catch (err) { toast(err.message, 'error'); }
+        toast(entry.status === 'accepted' ? `You and @${entry.user.username} are now friends!` : `Friend request sent to @${entry.user.username}`, 'success');
+      } catch (err) {
+        if (subBtn) subBtn.disabled = false;
+        toast(err.message, 'error');
+      }
     });
 
     $('#frStageBody', stage)?.addEventListener('click', async e => {
       if (e.target.closest('[data-fr-go-add]')) { SO.friendsTab = 'add'; renderFriendsStage(stage); return; }
       const addBtn = e.target.closest('[data-fr-add]');
       if (addBtn) {
+        addBtn.disabled = true;
         try {
           const entry = await call('sendFriendRequest', { username: addBtn.dataset.frAdd });
           upsertFriend(entry);
           SO.friendSearchText = '';
           SO.searchUsers = [];
+          SO.friendsTab = entry.status === 'accepted' ? 'all' : 'pending';
           renderAllSocial();
-          toast(`Friend request sent to @${addBtn.dataset.frAdd}`, 'success');
-        } catch (err) { toast(err.message, 'error'); }
+          toast(entry.status === 'accepted' ? `You and @${entry.user.username} are now friends!` : `Friend request sent to @${entry.user.username}`, 'success');
+        } catch (err) {
+          addBtn.disabled = false;
+          toast(err.message, 'error');
+        }
         return;
       }
       const accBtn = e.target.closest('[data-fr-accept]');
@@ -1418,21 +1511,43 @@
     const msgs = SO.messages.get(chId) || [];
     const callParts = isDm ? voiceParticipantsFor(chId) : [];
     const inThisCall = isDm && SO.voice.connected && SO.voice.channelId === chId;
-    const callActive = isDm && callParts.length > 0;
+    const isIncomingHere = isDm && !inThisCall && SO.incomingCall?.channel_id === chId;
+    const effectiveCallParts = (isIncomingHere && callParts.length === 0 && SO.incomingCall?.caller)
+      ? [{
+          user_id: SO.incomingCall.caller.id,
+          username: SO.incomingCall.caller.username,
+          display_name: SO.incomingCall.caller.display_name,
+          avatar_color: SO.incomingCall.caller.avatar_color,
+          avatar_url: SO.incomingCall.caller.avatar_url || null,
+          speaking: false, muted: false, deafened: false,
+        }]
+      : callParts;
+    const callActive = isDm && (effectiveCallParts.length > 0 || isIncomingHere);
     stage.classList.toggle('in-call', callActive);
 
     // 1:1 Discord Black Call Tray right under merged topbar (with LiteClip quick clip & audio boost)
-    const joinedIds = new Set(callParts.map(p => p.user_id));
-    const ringingPeers = (isDm && inThisCall)
-      ? (isGroup ? (dm.members || []) : (dm?.peer ? [dm.peer] : [])).filter(u => u && u.id !== SO.user?.id && !joinedIds.has(u.id))
-      : [];
+    const joinedIds = new Set(effectiveCallParts.map(p => p.user_id));
+    let ringingPeers = [];
+    if (isDm && inThisCall) {
+      ringingPeers = (isGroup ? (dm.members || []) : (dm?.peer ? [dm.peer] : []))
+        .filter(u => u && u.id !== SO.user?.id && !joinedIds.has(u.id));
+    } else if (isIncomingHere) {
+      const candidates = [];
+      if (SO.user && !joinedIds.has(SO.user.id)) candidates.push(SO.user);
+      if (isGroup) {
+        for (const u of (dm.members || [])) {
+          if (u && u.id !== SO.user?.id && !joinedIds.has(u.id)) candidates.push(u);
+        }
+      }
+      ringingPeers = candidates;
+    }
     const callStagePeers = [
+      ...effectiveCallParts.map(p => ({ ...p, ringing: false })),
       ...ringingPeers.map(u => ({
         user_id: u.id, username: u.username, display_name: u.display_name,
         avatar_color: u.avatar_color, avatar_url: u.avatar_url || null,
         ringing: true, speaking: false, muted: false, deafened: false,
       })),
-      ...callParts.map(p => ({ ...p, ringing: false })),
     ];
     const pingVal = SO.voice.pingMs || 0;
     const callStageHtml = callActive ? `
@@ -1441,12 +1556,12 @@
           ${callStagePeers.map(p => {
             const pName = p.display_name || p.username;
             const volSaved = SO.peerVolumes.get(p.user_id);
-            const volHint = p.user_id === SO.user?.id ? 'You' : p.ringing ? 'Ringing…' : (volSaved?.muted ? 'Muted for you' : volSaved && Math.round(volSaved.volume * 100) !== 100 ? `${Math.round(volSaved.volume * 100)}%` : '');
-            return `<button class="call-peer${p.speaking ? ' speaking' : ''}${p.ringing ? ' ringing' : ''}" data-call-peer="${esc(p.user_id)}" title="${p.user_id === SO.user?.id ? esc(pName) : p.ringing ? `${esc(pName)} · Ringing…` : `${esc(pName)} — click to adjust volume (0–300%)`}" aria-label="${esc(pName)}">
+            const volHint = p.ringing ? 'Ringing…' : p.user_id === SO.user?.id ? 'You' : (volSaved?.muted ? 'Muted for you' : volSaved && Math.round(volSaved.volume * 100) !== 100 ? `${Math.round(volSaved.volume * 100)}%` : '');
+            return `<button class="call-peer${p.speaking ? ' speaking' : ''}${p.ringing ? ' ringing' : ''}" data-call-peer="${esc(p.user_id)}" title="${p.ringing ? `${esc(pName)} · Ringing…` : p.user_id === SO.user?.id ? esc(pName) : `${esc(pName)} — click to adjust volume (0–300%)`}" aria-label="${esc(pName)}">
               <span class="call-peer-av">
                 <span class="call-peer-circle" style="background:${avatarColor(p.avatar_color)}">${avatarInner(pName, p.avatar_url)}</span>
                 ${p.deafened ? `<span class="call-peer-badge" title="Deafened">${icon('deafenOff')}</span>` : p.muted ? `<span class="call-peer-badge" title="Muted">${icon('micOff')}</span>` : ''}
-                ${p.ringing ? '<span class="call-peer-ringpill">Ringing…</span>' : ''}
+                ${p.ringing ? `<span class="call-peer-ringpill">${esc(pName)} · Ringing…</span>` : ''}
               </span>
               <span class="call-peer-tip">${esc(pName)}${volHint ? ` · ${esc(volHint)}` : ''}</span>
             </button>`;
@@ -1467,11 +1582,14 @@
             </div>
             <div class="call-pill">
               <button class="call-ctl" id="csClip" title="Save instant clip now" aria-label="Save instant clip">${icon('film')}</button>
-              <button class="call-ctl" id="csBoost" title="Voice Boost, Auto-Gain &amp; Noise Suppression" aria-label="Voice audio controls" aria-haspopup="menu">${icon('sliders')}</button>
+              <button class="call-ctl" id="csBoost" title="Voice Boost, Auto-Gain &amp; Echo Cancellation" aria-label="Voice audio controls" aria-haspopup="menu">${icon('sliders')}</button>
               <button class="call-ctl live" id="csPing" title="${pingVal > 0 ? `Voice Connected · ${pingVal} ms · 48 kbps Opus` : 'Voice Connected · 48 kbps Opus'}" aria-label="Voice connection quality">${icon('bars')}</button>
               <button class="call-ctl" id="csMore" title="More call options" aria-label="More call options" aria-haspopup="menu">${icon('more')}</button>
             </div>
             <button class="call-hangup" id="csLeave" title="Disconnect" aria-label="Disconnect call">${icon('phoneOff')}</button>
+          ` : isIncomingHere ? `
+            <button class="btn btn-success call-join-big" id="csJoin">${icon('phone')}Join Call</button>
+            <button class="btn call-decline-big" id="csDecline">${icon('phoneOff')}Decline</button>
           ` : `
             <button class="btn btn-success call-join-big" id="csJoin">${icon('phone')}Join Call</button>
           `}
@@ -1540,9 +1658,9 @@
           <button class="icon-btn" id="grpAddBtn" title="Add friend to group">${icon('userPlus')}</button>
           <button class="icon-btn" id="grpRenameBtn" title="Rename group">${icon('pencil')}</button>
         ` : ''}
-        ${isDm && !inThisCall ? `
-          <button class="btn ${callParts.length ? 'btn-success' : 'btn-primary'}" id="dmCallBtn">
-            ${icon('phone')}${callParts.length ? 'Join Call' : 'Voice Call'}
+        ${isDm && !callActive ? `
+          <button class="btn btn-primary" id="dmCallBtn">
+            ${icon('phone')}Voice Call
           </button>
         ` : ''}
         ${(!isDm || isGroup) ? `
@@ -1587,7 +1705,7 @@
       if (inThisCall) {
         call('leaveVoice').then(applyVoiceState).catch(e => toast(e.message, 'error'));
       } else {
-        if (!callParts.length && SO.user) {
+        if (!effectiveCallParts.length && SO.user) {
           SO.callStartedAt.set(chId, { by: SO.user.display_name || SO.user.username, ts: Date.now() });
         }
         call('joinVoice', { channelId: chId, label: isGroup ? title : `DM · ${title}` })
@@ -1596,7 +1714,15 @@
       }
     };
     $('#dmCallBtn', stage)?.addEventListener('click', toggleCall);
-    $('#csJoin', stage)?.addEventListener('click', toggleCall);
+    $('#csJoin', stage)?.addEventListener('click', () => {
+      if (isIncomingHere && SO.incomingCall) answerIncomingCall(SO.incomingCall);
+      else toggleCall();
+    });
+    $('#csDecline', stage)?.addEventListener('click', () => {
+      stopRinging();
+      call('declineCall', { channelId: chId }).catch(() => {});
+      renderSquadsView();
+    });
     $('#csLeave', stage)?.addEventListener('click', toggleCall);
     $('#csMute', stage)?.addEventListener('click', () => call('setVoiceMute', { muted: !SO.voice.muted }).then(applyVoiceState).catch(e => toast(e.message, 'error')));
     $('#csDeafen', stage)?.addEventListener('click', () => call('setVoiceDeafen', { deafened: !SO.voice.deafened }).then(applyVoiceState).catch(e => toast(e.message, 'error')));
@@ -2058,7 +2184,7 @@
 
   function openNewDmOrGroupModal(preselected = []) {
     const friends = SO.friends.filter(f => f.status === 'accepted');
-    const selected = new Set(preselected);
+    const selected = new Set(Array.isArray(preselected) ? preselected : []);
 
     const m = openModal({
       title: 'New Message or Group Chat',
@@ -2604,23 +2730,32 @@
   function openInviteMemberModal() {
     const sq = SO.squadDetail?.squad;
     if (!sq) return;
+    const existing = new Set((SO.squadDetail?.members || []).map(m => m.user.username.toLowerCase()));
+    const available = SO.friends.filter(f => f.status === 'accepted' && !existing.has(f.user.username.toLowerCase()));
     const m = openModal({
       title: `Invite to ${sq.name}`,
       body: `<div class="form-stack">
-        <label><span>Add friend by @username</span><input class="field" id="mInvUser" placeholder="username" maxlength="32" autofocus></label>
+        <label><span>Add friend by @username or display name</span><input class="field" id="mInvUser" placeholder="username" maxlength="32" autofocus></label>
+        ${available.length ? `<div class="pick-list">${available.map(f => `
+          <button class="pick-row" type="button" data-quick-inv="${esc(f.user.username)}">
+            <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${avatarInner(f.user.display_name || f.user.username, f.user.avatar_url)}</span>
+            <span class="pick-row-meta"><b>${esc(f.user.display_name || f.user.username)}</b><span>@${esc(f.user.username)}</span></span>
+          </button>
+        `).join('')}</div>` : ''}
         <div class="link-field" style="margin-top:4px">
           <input class="field" readonly value="${esc(sq.invite_code)}" aria-label="Invite code">
           <button class="btn" type="button" id="mCopyInv">${icon('copy')}Copy code</button>
         </div>
         <p class="field-error" id="mErr" hidden></p>
       </div>`,
-      actions: [{ label: 'Close' }, { label: 'Add to Server', kind: 'primary', run: submit }],
+      actions: [{ label: 'Close' }, { label: 'Add to Server', kind: 'primary', run: () => submit() }],
     });
     const inp = $('#mInvUser', m.el), err = $('#mErr', m.el);
     $('#mCopyInv', m.el).addEventListener('click', () => call('copyText', { text: sq.invite_code }).then(() => toast('Invite code copied', 'success')));
     inp.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
-    async function submit() {
-      const username = inp.value.trim().replace(/^@/, '');
+    for (const btn of $$('[data-quick-inv]', m.el)) btn.addEventListener('click', () => submit(btn.dataset.quickInv));
+    async function submit(forced) {
+      const username = (forced || inp.value).trim().replace(/^@/, '');
       if (!username) { err.textContent = 'Enter a username'; err.hidden = false; return; }
       m.busy = true;
       try {
@@ -2880,10 +3015,12 @@
     SO.voice = vs;
     if (SO.incomingCall && vs.connected && vs.channelId === SO.incomingCall.channel_id) stopRinging();
     if (SO.incomingCall) {
-      const stillIn = voiceParticipantsFor(SO.incomingCall.channel_id).length > 0;
-      if (!stillIn) stopRinging();
+      const n = voiceParticipantsFor(SO.incomingCall.channel_id).length;
+      if (n > 0) SO.incomingCallSawParticipants = true;
+      else if (SO.incomingCallSawParticipants || Date.now() - SO.incomingCallAt > 2500) stopRinging();
     }
     renderSidebarSocial();
+    renderIncomingCall();
     if (S.view === 'squads') {
       renderServerStrip();
       renderContextRail();
@@ -2923,6 +3060,7 @@
     } else if (view === 'settings') {
       loadAudioDevices();
     }
+    renderIncomingCall();
   };
 
   window.__socialOnEvent = (event, data) => {
@@ -3135,7 +3273,7 @@
     ];
 
     window.__mockSocialApi = {
-      serverHealth: () => ({ status: 'ok', version: '2.4.0' }),
+      serverHealth: () => ({ status: 'ok', version: '2.5.0' }),
       authLogin: ({ username }, _, ctx) => { signedIn = true; mockUser.username = username; mockUser.display_name = username; ctx.state.account = mockUser; ctx.state.wsConnected = true; return mockUser; },
       authRegister: ({ username, displayName }, _, ctx) => { signedIn = true; mockUser.username = username; mockUser.display_name = displayName || username; ctx.state.account = mockUser; ctx.state.wsConnected = true; return mockUser; },
       authLogout: (_, __, ctx) => { signedIn = false; ctx.state.account = null; ctx.state.wsConnected = false; return null; },
@@ -3199,12 +3337,15 @@
       declineCall: () => null,
       setPresenceStatus: () => null,
       setVoiceQuick: (args, _, ctx) => {
+        if (args.echoCancellation !== undefined) ctx.state.settings.voiceEchoCancellation = args.echoCancellation;
         if (args.autoGain !== undefined) ctx.state.settings.voiceAutoGain = args.autoGain;
         if (args.noiseSuppression !== undefined) ctx.state.settings.voiceNoiseSuppression = args.noiseSuppression;
         if (args.inputDevice !== undefined) ctx.state.settings.voiceInputDevice = args.inputDevice;
         if (args.outputDevice !== undefined) ctx.state.settings.voiceOutputDevice = args.outputDevice;
         return ctx.state;
       },
+      saveClip: () => ({ saved: true }),
+      playSfx: () => null,
       listDms: () => mockDms,
       createDm: ({ username }) => mockDms.find(d => !d.is_group && d.peer.username === username) || { channel_id: 'dm-' + username, peer: mockFendo, is_group: false, members: [mockUser, mockFendo] },
       createGroupDm: ({ name, usernames }) => {
@@ -3265,7 +3406,7 @@
           SO.typing.set('grp-1', new Map([[mockFendo.id, { name: 'Fendo', until: Date.now() + 60000 }]]));
           renderSquadsView();
         }
-        if (location.hash.includes('ringing')) {
+        if (location.hash.includes('incomingcall') || location.hash.includes('ringing')) {
           startRinging({ channel_id: 'dm-1', channel_name: 'Fendo', is_group: false, caller: mockFendo });
         }
         if (location.hash.includes('profile')) {

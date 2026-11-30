@@ -1754,15 +1754,7 @@ impl Database {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
 
-        let peer = tx
-            .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
-                        avatar_ext, avatar_updated_at
-                 FROM users WHERE username = ?1 COLLATE NOCASE",
-                params![target_username],
-                row_to_user,
-            )
-            .optional()?
+        let peer = find_user_by_handle(&tx, target_username)?
             .ok_or(DbError::NotFound("Target user not found"))?;
 
         if peer.id == user_id {
@@ -1844,15 +1836,7 @@ impl Database {
             if uname.is_empty() {
                 continue;
             }
-            let u = tx
-                .query_row(
-                    "SELECT id, username, display_name, password_hash, avatar_color, created_at,
-                            avatar_ext, avatar_updated_at
-                     FROM users WHERE username = ?1 COLLATE NOCASE",
-                    params![uname],
-                    row_to_user,
-                )
-                .optional()?
+            let u = find_user_by_handle(&tx, uname)?
                 .ok_or_else(|| DbError::BadRequest(format!("No user found named @{uname}")))?;
             if !member_ids.contains(&u.id) {
                 member_ids.push(u.id);
@@ -1975,15 +1959,7 @@ impl Database {
         if !allowed {
             return Err(DbError::Forbidden("Not a member of this group chat"));
         }
-        let target = tx
-            .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
-                        avatar_ext, avatar_updated_at
-                 FROM users WHERE username = ?1 COLLATE NOCASE",
-                params![target_username.trim().trim_start_matches('@')],
-                row_to_user,
-            )
-            .optional()?
+        let target = find_user_by_handle(&tx, target_username)?
             .ok_or(DbError::NotFound("No user found with that username"))?;
         tx.execute(
             "INSERT OR IGNORE INTO dm_participants (channel_id, user_id) VALUES (?1, ?2)",
@@ -2134,15 +2110,7 @@ impl Database {
             .optional()?
             .ok_or(DbError::NotFound("User not found"))?;
 
-        let target = tx
-            .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
-                        avatar_ext, avatar_updated_at
-                 FROM users WHERE username = ?1 COLLATE NOCASE",
-                params![target_username.trim()],
-                row_to_user,
-            )
-            .optional()?
+        let target = find_user_by_handle(&tx, target_username)?
             .ok_or(DbError::NotFound("No user found with that username"))?;
 
         if target.id == requester.id {
@@ -2299,15 +2267,7 @@ impl Database {
             return Err(DbError::Forbidden("Not a member of this squad"));
         }
 
-        let target = tx
-            .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
-                        avatar_ext, avatar_updated_at
-                 FROM users WHERE username = ?1 COLLATE NOCASE",
-                params![target_username.trim()],
-                row_to_user,
-            )
-            .optional()?
+        let target = find_user_by_handle(&tx, target_username)?
             .ok_or(DbError::NotFound("No user found with that username"))?;
 
         let now = now_ms();
@@ -2324,6 +2284,39 @@ impl Database {
 
 fn canonical_pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
     if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Finds a user by exact case-insensitive `@username`, falling back to a unique case-insensitive `display_name`.
+fn find_user_by_handle(conn: &Connection, raw: &str) -> DbResult<Option<UserRow>> {
+    let q = raw.trim().trim_start_matches('@').trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    if let Some(u) = conn
+        .query_row(
+            "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                    avatar_ext, avatar_updated_at
+             FROM users WHERE username = ?1 COLLATE NOCASE",
+            params![q],
+            row_to_user,
+        )
+        .optional()?
+    {
+        return Ok(Some(u));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                avatar_ext, avatar_updated_at
+         FROM users WHERE display_name = ?1 COLLATE NOCASE LIMIT 2",
+    )?;
+    let mut matches = stmt
+        .query_map(params![q], row_to_user)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if matches.len() == 1 {
+        Ok(matches.pop())
+    } else {
+        Ok(None)
+    }
 }
 
 // ---- Internal SQL helpers ----

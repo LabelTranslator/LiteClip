@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Result, anyhow, bail};
 use liteclip_core::{ClipKey, Config, Library, TrackMix, medal, share, win32};
-use liteclip_net::{SquadClient, UploadClipParams, VoiceEngine};
+use liteclip_net::{SfxKind, SquadClient, UploadClipParams, VoiceEngine};
 use liteclip_protocol::{
     ChannelKind, ChatMessage, ClientEvent, CreateAlbumRequest, CreateChannelRequest,
     CreateSquadRequest, LoginRequest, RegisterRequest, SendMessageRequest, SquadClip,
@@ -1188,6 +1188,9 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
             if let Some(v) = a.get("autoGain").and_then(|v| v.as_bool()) {
                 cfg.voice_auto_gain = v;
             }
+            if let Some(v) = a.get("echoCancellation").and_then(|v| v.as_bool()) {
+                cfg.voice_echo_cancellation = v;
+            }
             if let Some(v) = a.get("noiseSuppression").and_then(|v| v.as_bool()) {
                 cfg.voice_noise_suppression = v;
             }
@@ -1208,6 +1211,10 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         "setVoiceMute" => {
             let muted = a.get("muted").and_then(|v| v.as_bool()).unwrap_or(false);
             b.voice.set_muted(muted);
+            b.tones.play(
+                if muted { SfxKind::MicMute } else { SfxKind::MicUnmute },
+                b.output_device_opt(),
+            );
             let st = b.voice.status();
             if let Some(ws) = b.ws_handle.lock().clone()
                 && st.connected
@@ -1226,6 +1233,10 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         "setVoiceDeafen" => {
             let deafened = a.get("deafened").and_then(|v| v.as_bool()).unwrap_or(false);
             b.voice.set_deafened(deafened);
+            b.tones.play(
+                if deafened { SfxKind::DeafenOn } else { SfxKind::DeafenOff },
+                b.output_device_opt(),
+            );
             let st = b.voice.status();
             if let Some(ws) = b.ws_handle.lock().clone()
                 && st.connected
@@ -1239,6 +1250,31 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
             let vs = b.voice_status_json();
             b.send_event("voiceState", vs.clone());
             Ok(vs)
+        }
+
+        "saveClip" => {
+            b.trigger_save_hotkey(0);
+            Ok(Value::Null)
+        }
+
+        "playSfx" => {
+            let kind = match a.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+                "voiceJoin" => Some(SfxKind::VoiceJoin),
+                "voiceLeave" => Some(SfxKind::VoiceLeave),
+                "peerJoin" => Some(SfxKind::PeerJoin),
+                "peerLeave" => Some(SfxKind::PeerLeave),
+                "micMute" => Some(SfxKind::MicMute),
+                "micUnmute" => Some(SfxKind::MicUnmute),
+                "deafenOn" => Some(SfxKind::DeafenOn),
+                "deafenOff" => Some(SfxKind::DeafenOff),
+                "messageIn" => Some(SfxKind::MessageIn),
+                "clipSaved" => Some(SfxKind::ClipSaved),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                b.tones.play(k, b.output_device_opt());
+            }
+            Ok(Value::Null)
         }
 
         "setPeerVolume" => {
@@ -1378,6 +1414,9 @@ fn apply_settings(b: &Arc<AppBackend>, s: &Value) -> Result<Value> {
     }
     if let Some(v) = s.get("voiceNoiseSuppression").and_then(|v| v.as_bool()) {
         next.voice_noise_suppression = v;
+    }
+    if let Some(v) = s.get("voiceEchoCancellation").and_then(|v| v.as_bool()) {
+        next.voice_echo_cancellation = v;
     }
     if let Some(v) = s.get("voiceAutoGain").and_then(|v| v.as_bool()) {
         next.voice_auto_gain = v;

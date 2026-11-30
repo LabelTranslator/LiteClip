@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use liteclip_core::{
     ClipEntry, Config, Ffmpeg, Library, MedalClip, TimelineData, clock, medal, updater, win32,
 };
-use liteclip_net::{CallTonePlayer, SquadClient, VoiceEngine, WsHandle, WsIncoming};
-use liteclip_protocol::{ServerEvent, UserPublic, VoiceRoomState};
+use liteclip_net::{CallTonePlayer, SfxKind, SquadClient, VoiceEngine, WsHandle, WsIncoming};
+use liteclip_protocol::{FriendStatus, ServerEvent, UserPublic, VoiceRoomState};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
@@ -561,7 +561,7 @@ impl AppBackend {
                 if self.voice.status().channel_id.as_deref() == Some(channel_id.as_str()) {
                     // Friend picked up our call or joined our voice channel!
                     self.tones.stop_ring();
-                    self.tones.play_join(self.output_device_opt());
+                    self.tones.play(SfxKind::PeerJoin, self.output_device_opt());
                     self.voice.peer_joined(participant.clone());
                 }
                 self.send_event("voiceState", self.voice_status_json());
@@ -589,10 +589,20 @@ impl AppBackend {
                     }
                 }
                 if self.voice.status().channel_id.as_deref() == Some(channel_id.as_str()) {
-                    self.tones.play_leave(self.output_device_opt());
+                    self.tones.play(SfxKind::PeerLeave, self.output_device_opt());
                     self.voice.peer_left(user_id, *speaker_id);
                 }
                 self.send_event("voiceState", self.voice_status_json());
+            }
+            ServerEvent::MessageCreated { message } => {
+                let is_mine = self
+                    .me
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|m| m.id == message.author_id);
+                if !is_mine && !self.dnd.load(Ordering::Relaxed) {
+                    self.tones.play(SfxKind::MessageIn, self.output_device_opt());
+                }
             }
             ServerEvent::IncomingCall {
                 channel_id,
@@ -648,6 +658,18 @@ impl AppBackend {
                     self.voice.peer_updated(participant.clone());
                 }
                 self.send_event("voiceState", self.voice_status_json());
+            }
+            ServerEvent::FriendUpdated { entry } => {
+                if entry.status == FriendStatus::PendingIncoming
+                    && !self.dnd.load(Ordering::Relaxed)
+                {
+                    self.tones.play(SfxKind::MessageIn, self.output_device_opt());
+                }
+            }
+            ServerEvent::SquadInvited { .. } => {
+                if !self.dnd.load(Ordering::Relaxed) {
+                    self.tones.play(SfxKind::MessageIn, self.output_device_opt());
+                }
             }
             _ => {}
         }
@@ -785,6 +807,7 @@ impl AppBackend {
                 let _guard = save_guard;
                 match res {
                     Ok((_, label)) => {
+                        b.tones.play(SfxKind::ClipSaved, b.output_device_opt());
                         b.send_event("clipsChanged", json!({}));
                         b.emit_state();
                         b.toast(format!("Clip saved ({label})"), "success");
@@ -865,6 +888,7 @@ impl AppBackend {
 
 pub fn apply_voice_config(voice: &VoiceEngine, cfg: &Config) {
     voice.set_noise_suppression(cfg.voice_noise_suppression);
+    voice.set_echo_cancellation(cfg.voice_echo_cancellation);
     voice.set_auto_gain_control(cfg.voice_auto_gain);
     voice.set_input_gain(cfg.voice_input_gain);
     voice.set_vad_threshold(cfg.voice_vad_threshold_db);
@@ -1018,6 +1042,7 @@ pub fn settings_to_json(cfg: &Config) -> Value {
         // Extended Squads & Voice settings
         "serverUrl": cfg.server_url,
         "voiceNoiseSuppression": cfg.voice_noise_suppression,
+        "voiceEchoCancellation": cfg.voice_echo_cancellation,
         "voiceAutoGain": cfg.voice_auto_gain,
         "voiceInputGain": cfg.voice_input_gain,
         "voiceVadThresholdDb": cfg.voice_vad_threshold_db,

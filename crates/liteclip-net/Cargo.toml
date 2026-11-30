@@ -20,5 +20,6 @@ futures-util = "0.3"
 cpal = "0.15"
 opus2 = { version = "0.4", default-features = false, features = ["backend-mousiki"] }
 nnnoiseless = "0.5"
+aec3 = "0.4"
 parking_lot = "0.12"
 tokio-util = { version = "0.7", features = ["io"] }
