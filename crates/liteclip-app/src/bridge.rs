@@ -8,7 +8,7 @@ use liteclip_net::{SquadClient, UploadClipParams, VoiceEngine};
 use liteclip_protocol::{
     ChannelKind, ChatMessage, ClientEvent, CreateAlbumRequest, CreateChannelRequest,
     CreateSquadRequest, LoginRequest, RegisterRequest, SendMessageRequest, SquadClip,
-    UpdateProfileRequest,
+    UpdateProfileRequest, UpdateSquadRequest,
 };
 use serde_json::{Value, json};
 
@@ -91,6 +91,7 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         }
 
         "rename" => {
+            let _guard = b.track_save_job();
             let id = req_str(a, "id")?;
             let title = req_str(a, "title")?;
             let cfg = b.cfg.lock().clone();
@@ -116,6 +117,7 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         }
 
         "trim" => {
+            let _guard = b.track_save_job();
             let id = req_str(a, "id")?.to_string();
             let start = a.get("start").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let end = a.get("end").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -173,11 +175,19 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
         }
 
         "setAudioMix" => {
+            let _guard = b.track_save_job();
             let id = req_str(a, "id")?;
             let mix = parse_mix(a.get("mix"));
             let cfg = b.cfg.lock().clone();
             let updated = b.library.set_audio_mix(&cfg, id, mix)?;
             Ok(clip_to_json(&updated))
+        }
+
+        "windowClosingAck" => {
+            if let Some(ref p) = *b.proxy.lock() {
+                let _ = p.send_event(UserEvent::CloseWindowNow);
+            }
+            Ok(Value::Null)
         }
 
         "generateSquadCode" => Ok(json!({ "code": generate_squad_code() })),
@@ -588,6 +598,31 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
             Ok(Value::Null)
         }
 
+        "updateSquad" => {
+            let squad_id = req_str(a, "squadId")?;
+            let name = a
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let icon_color = a
+                .get("iconColor")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let squad = b.rt.block_on(
+                b.client
+                    .update_squad(squad_id, UpdateSquadRequest { name, icon_color }),
+            )?;
+            Ok(serde_json::to_value(squad)?)
+        }
+
+        "regenerateInvite" => {
+            let squad_id = req_str(a, "squadId")?;
+            let squad = b.rt.block_on(b.client.regenerate_invite(squad_id))?;
+            Ok(serde_json::to_value(squad)?)
+        }
+
         "inviteSquadMember" => {
             let squad_id = req_str(a, "squadId")?;
             let username = req_str(a, "username")?.trim().trim_start_matches('@');
@@ -607,6 +642,16 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
             let ch = b
                 .rt
                 .block_on(b.client.create_channel(squad_id, CreateChannelRequest { name, kind }))?;
+            Ok(serde_json::to_value(ch)?)
+        }
+
+        "renameChannel" => {
+            let squad_id = req_str(a, "squadId")?;
+            let channel_id = req_str(a, "channelId")?;
+            let name = req_str(a, "name")?.trim();
+            let ch = b
+                .rt
+                .block_on(b.client.rename_channel(squad_id, channel_id, name))?;
             Ok(serde_json::to_value(ch)?)
         }
 
@@ -814,6 +859,11 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(String::from);
+            let reply_to_id = a
+                .get("replyToId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             if content.is_empty() && clip_id.is_none() && attachment_id.is_none() {
                 bail!("Message can't be empty");
             }
@@ -823,14 +873,54 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
                     content,
                     clip_id,
                     attachment_id,
+                    reply_to_id,
                 },
             ))?;
             hydrate_message(&b.client, &mut msg);
             Ok(serde_json::to_value(msg)?)
         }
 
+        "editMessage" => {
+            let message_id = req_str(a, "messageId")?;
+            let content = req_str(a, "content")?.trim();
+            if content.is_empty() {
+                bail!("Message can't be empty");
+            }
+            let mut msg = b.rt.block_on(b.client.edit_message(message_id, content))?;
+            hydrate_message(&b.client, &mut msg);
+            Ok(serde_json::to_value(msg)?)
+        }
+
+        "deleteMessage" => {
+            let message_id = req_str(a, "messageId")?;
+            b.rt.block_on(b.client.delete_message(message_id))?;
+            Ok(Value::Null)
+        }
+
+        "toggleMessageReaction" => {
+            let message_id = req_str(a, "messageId")?;
+            let emoji = req_str(a, "emoji")?;
+            let reactions = b
+                .rt
+                .block_on(b.client.toggle_message_reaction(message_id, emoji))?;
+            Ok(serde_json::to_value(reactions)?)
+        }
+
+        "sendTyping" => {
+            let channel_id = req_str(a, "channelId")?.to_string();
+            if let Some(ws) = b.ws_handle.lock().clone() {
+                let _ = ws.send_event(ClientEvent::Typing { channel_id });
+            }
+            Ok(Value::Null)
+        }
+
         "attachFileToChannel" => {
             let channel_id = req_str(a, "channelId")?;
+            let reply_to_id = a
+                .get("replyToId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             let Some(file_path) = rfd::FileDialog::new()
                 .set_title("Attach file to message")
                 .pick_file()
@@ -846,6 +936,54 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
                     content: String::new(),
                     clip_id: None,
                     attachment_id: Some(att.id),
+                    reply_to_id,
+                },
+            ))?;
+            hydrate_message(&b.client, &mut msg);
+            Ok(serde_json::to_value(msg)?)
+        }
+
+        "pasteAttachment" => {
+            let channel_id = req_str(a, "channelId")?;
+            let filename = a
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("pasted-image.png");
+            let content_type = a
+                .get("contentType")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("image/png");
+            let data_b64 = req_str(a, "dataBase64")?;
+            let caption = a
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let reply_to_id = a
+                .get("replyToId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let bytes = decode_base64(data_b64)?;
+            if bytes.is_empty() || bytes.len() > 25 * 1024 * 1024 {
+                bail!("Pasted file must be under 25 MB");
+            }
+            let att = b.rt.block_on(b.client.upload_attachment_bytes(
+                channel_id,
+                filename,
+                content_type,
+                bytes,
+            ))?;
+            let mut msg = b.rt.block_on(b.client.send_message(
+                channel_id,
+                SendMessageRequest {
+                    content: caption,
+                    clip_id: None,
+                    attachment_id: Some(att.id),
+                    reply_to_id,
                 },
             ))?;
             hydrate_message(&b.client, &mut msg);
@@ -861,6 +999,56 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
             let username = req_str(a, "username")?.trim().trim_start_matches('@');
             let dm = b.rt.block_on(b.client.create_dm(username))?;
             Ok(serde_json::to_value(dm)?)
+        }
+
+        "createGroupDm" => {
+            let name = a
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let usernames: Vec<String> = a
+                .get("usernames")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().trim_start_matches('@').to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let conv = b.rt.block_on(b.client.create_group_dm(name, usernames))?;
+            Ok(serde_json::to_value(conv)?)
+        }
+
+        "updateGroupDm" => {
+            let channel_id = req_str(a, "channelId")?;
+            let name = req_str(a, "name")?.trim();
+            let conv = b.rt.block_on(b.client.update_group_dm(channel_id, name))?;
+            Ok(serde_json::to_value(conv)?)
+        }
+
+        "addGroupMember" => {
+            let channel_id = req_str(a, "channelId")?;
+            let username = req_str(a, "username")?.trim().trim_start_matches('@');
+            let conv = b
+                .rt
+                .block_on(b.client.add_group_member(channel_id, username))?;
+            Ok(serde_json::to_value(conv)?)
+        }
+
+        "leaveGroupDm" => {
+            let channel_id = req_str(a, "channelId")?;
+            b.rt.block_on(b.client.leave_group_dm(channel_id))?;
+            Ok(Value::Null)
+        }
+
+        "declineCall" => {
+            let channel_id = req_str(a, "channelId")?.to_string();
+            if let Some(ws) = b.ws_handle.lock().clone() {
+                let _ = ws.send_event(ClientEvent::DeclineCall { channel_id });
+            }
+            Ok(Value::Null)
         }
 
         // ============================================================
@@ -1304,6 +1492,34 @@ pub fn hydrate_message(client: &SquadClient, msg: &mut ChatMessage) {
     if let Some(ref mut att) = msg.attachment {
         att.url = abs_authed_url(client, &att.url);
     }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let raw = input
+        .split_once("base64,")
+        .map(|(_, r)| r)
+        .unwrap_or(input);
+    let mut out = Vec::with_capacity(raw.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in raw.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => bail!("Invalid base64 attachment data"),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Ok(out)
 }
 
 fn clean_error(raw: &str) -> String {

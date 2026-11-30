@@ -964,3 +964,75 @@ fn clip_player_opens_local_mp4_decodes_frames_and_seeks() {
     );
     player.close();
 }
+
+#[test]
+fn trim_replace_refreshes_duration_and_thumb_synchronously() {
+    let Some(ffmpeg_exe) = Ffmpeg::find(&Config::default()) else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let clips_dir = tmp.path().join("clips");
+    let thumb_dir = tmp.path().join("thumbs");
+    let preview_dir = tmp.path().join("preview");
+    fs::create_dir_all(&clips_dir).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.clips_folder = clips_dir.clone();
+
+    let clip_path = clips_dir.join("auto-trim-test.mp4");
+    let status = std::process::Command::new(&ffmpeg_exe)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=4.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            clip_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg sample clip");
+    assert!(status.success());
+
+    let lib = Library::with_dirs(thumb_dir, preview_dir);
+    lib.set_ffmpeg(Some(ffmpeg_exe.clone()));
+    lib.added(&cfg, &clip_path, "recorded", None, 0, false);
+
+    let replaced_id = share::trim(
+        &cfg,
+        &ffmpeg_exe,
+        None,
+        &lib,
+        "auto-trim-test.mp4",
+        1.0,
+        2.5,
+        true,
+        &|_| {},
+    )
+    .expect("trim replace");
+    assert_eq!(replaced_id, "auto-trim-test.mp4");
+
+    let entry = lib.get(&cfg, &replaced_id).expect("library get after trim");
+    assert!(
+        (entry.duration - 1.5).abs() < 0.35,
+        "expected ~1.5s trimmed duration immediately after replace, got {:.2}s",
+        entry.duration
+    );
+    assert_eq!((entry.width, entry.height), (640, 360));
+    assert!(
+        entry.thumb_path.as_ref().is_some_and(|p| p.is_file()),
+        "expected fresh thumbnail immediately after trim replace"
+    );
+}

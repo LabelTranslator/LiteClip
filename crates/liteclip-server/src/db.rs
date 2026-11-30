@@ -170,6 +170,7 @@ fn channel_kind_to_str(kind: &ChannelKind) -> &'static str {
         ChannelKind::Text => "text",
         ChannelKind::Voice => "voice",
         ChannelKind::Dm => "dm",
+        ChannelKind::GroupDm => "group_dm",
     }
 }
 
@@ -177,6 +178,7 @@ fn str_to_channel_kind(s: &str) -> ChannelKind {
     match s {
         "voice" => ChannelKind::Voice,
         "dm" => ChannelKind::Dm,
+        "group_dm" => ChannelKind::GroupDm,
         _ => ChannelKind::Text,
     }
 }
@@ -310,9 +312,20 @@ impl Database {
                 content TEXT NOT NULL,
                 clip_id TEXT REFERENCES clips(id) ON DELETE SET NULL,
                 attachment_id TEXT REFERENCES attachments(id) ON DELETE SET NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                edited_at INTEGER,
+                reply_to_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_messages_channel_created ON messages(channel_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS message_reactions (
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                emoji TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (message_id, user_id, emoji)
+            );
+            CREATE INDEX IF NOT EXISTS idx_message_reactions_msg ON message_reactions(message_id);
 
             CREATE TABLE IF NOT EXISTS friendships (
                 user_a TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -327,6 +340,10 @@ impl Database {
             ",
         )
         .context("failed to initialize sqlite schema")?;
+
+        // Backward-compatible additive migrations for existing databases.
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN edited_at INTEGER", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_to_id TEXT", []);
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -634,6 +651,28 @@ impl Database {
         Ok(squad)
     }
 
+    pub fn update_squad(
+        &self,
+        squad_id: &str,
+        name: Option<&str>,
+        icon_color: Option<&str>,
+    ) -> DbResult<Squad> {
+        let conn = self.conn.lock();
+        if let Some(n) = name {
+            conn.execute(
+                "UPDATE squads SET name = ?1 WHERE id = ?2",
+                params![n, squad_id],
+            )?;
+        }
+        if let Some(c) = icon_color {
+            conn.execute(
+                "UPDATE squads SET icon_color = ?1 WHERE id = ?2",
+                params![c, squad_id],
+            )?;
+        }
+        get_squad_with_conn(&conn, squad_id)
+    }
+
     /// Leaves a squad. Returns voice channel IDs belonging to the squad plus any clip files
     /// that must be deleted from disk if the squad had no remaining members.
     pub fn leave_squad(&self, squad_id: &str, user_id: &str) -> DbResult<LeaveSquadResult> {
@@ -729,7 +768,7 @@ impl Database {
         name: &str,
         kind: ChannelKind,
     ) -> DbResult<Channel> {
-        if kind == ChannelKind::Dm {
+        if matches!(kind, ChannelKind::Dm | ChannelKind::GroupDm) {
             return Err(DbError::BadRequest(
                 "Cannot create a DM channel inside a squad".into(),
             ));
@@ -755,6 +794,29 @@ impl Database {
             position: next_pos,
             created_at,
         })
+    }
+
+    pub fn rename_squad_channel(
+        &self,
+        squad_id: &str,
+        channel_id: &str,
+        name: &str,
+    ) -> DbResult<Channel> {
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE channels SET name = ?1 WHERE id = ?2 AND squad_id = ?3",
+            params![name, channel_id, squad_id],
+        )?;
+        if updated == 0 {
+            return Err(DbError::NotFound("Channel not found"));
+        }
+        conn.query_row(
+            "SELECT id, squad_id, name, kind, position, created_at FROM channels WHERE id = ?1",
+            params![channel_id],
+            row_to_channel,
+        )
+        .optional()?
+        .ok_or(DbError::NotFound("Channel not found"))
     }
 
     pub fn get_channel(&self, channel_id: &str) -> DbResult<Option<Channel>> {
@@ -1381,6 +1443,7 @@ impl Database {
         content: &str,
         clip_id: Option<&str>,
         attachment_id: Option<&str>,
+        reply_to_id: Option<&str>,
     ) -> DbResult<ChatMessage> {
         let conn = self.conn.lock();
 
@@ -1412,55 +1475,198 @@ impl Database {
             }
         }
 
+        let valid_reply = if let Some(rid) = reply_to_id.filter(|s| !s.trim().is_empty()) {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND channel_id = ?2)",
+                params![rid, channel_id],
+                |r| r.get(0),
+            )?;
+            if exists { Some(rid) } else { None }
+        } else {
+            None
+        };
+
         let id = Uuid::new_v4().to_string();
         let created_at = now_ms();
         conn.execute(
-            "INSERT INTO messages (id, channel_id, author_id, content, clip_id, attachment_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, channel_id, author_id, content, clip_id, attachment_id, created_at],
+            "INSERT INTO messages (id, channel_id, author_id, content, clip_id, attachment_id, created_at, reply_to_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, channel_id, author_id, content, clip_id, attachment_id, created_at, valid_reply],
         )?;
-        get_message_with_conn(&conn, &id, None)
+        get_message_with_conn(&conn, &id, Some(author_id))
     }
 
-    // ---- Direct Messages ----
+    pub fn edit_message(
+        &self,
+        message_id: &str,
+        requester_id: &str,
+        content: &str,
+    ) -> DbResult<ChatMessage> {
+        let conn = self.conn.lock();
+        let author_id: String = conn
+            .query_row(
+                "SELECT author_id FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("Message not found"))?;
+        if author_id != requester_id {
+            return Err(DbError::Forbidden("You can only edit your own messages"));
+        }
+        conn.execute(
+            "UPDATE messages SET content = ?1, edited_at = ?2 WHERE id = ?3",
+            params![content, now_ms(), message_id],
+        )?;
+        get_message_with_conn(&conn, message_id, Some(requester_id))
+    }
+
+    pub fn delete_message(&self, message_id: &str, requester_id: &str) -> DbResult<String> {
+        let conn = self.conn.lock();
+        let row: Option<(String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT m.channel_id, m.author_id, c.squad_id
+                 FROM messages m
+                 JOIN channels c ON c.id = m.channel_id
+                 WHERE m.id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((channel_id, author_id, squad_id)) = row else {
+            return Err(DbError::NotFound("Message not found"));
+        };
+        let is_owner = if let Some(sid) = squad_id {
+            conn.query_row(
+                "SELECT owner_id FROM squads WHERE id = ?1",
+                params![sid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|oid| oid == requester_id)
+        } else {
+            false
+        };
+        if author_id != requester_id && !is_owner {
+            return Err(DbError::Forbidden(
+                "Only the author or squad owner can delete this message",
+            ));
+        }
+        conn.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        Ok(channel_id)
+    }
+
+    pub fn toggle_message_reaction(
+        &self,
+        message_id: &str,
+        user_id: &str,
+        emoji: &str,
+    ) -> DbResult<(String, Vec<ReactionSummary>)> {
+        let conn = self.conn.lock();
+        let (channel_id, squad_id): (String, Option<String>) = conn
+            .query_row(
+                "SELECT m.channel_id, c.squad_id
+                 FROM messages m
+                 JOIN channels c ON c.id = m.channel_id
+                 WHERE m.id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("Message not found"))?;
+        let allowed: bool = match squad_id.as_deref() {
+            Some(sid) => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM squad_members WHERE squad_id = ?1 AND user_id = ?2)",
+                params![sid, user_id],
+                |r| r.get(0),
+            )?,
+            None => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM dm_participants WHERE channel_id = ?1 AND user_id = ?2)",
+                params![channel_id, user_id],
+                |r| r.get(0),
+            )?,
+        };
+        if !allowed {
+            return Err(DbError::Forbidden("No access to this channel"));
+        }
+        let deleted = conn.execute(
+            "DELETE FROM message_reactions WHERE message_id = ?1 AND user_id = ?2 AND emoji = ?3",
+            params![message_id, user_id, emoji],
+        )?;
+        if deleted == 0 {
+            conn.execute(
+                "INSERT INTO message_reactions (message_id, user_id, emoji, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![message_id, user_id, emoji, now_ms()],
+            )?;
+        }
+        let reactions = get_message_reactions(&conn, message_id, Some(user_id))?;
+        Ok((channel_id, reactions))
+    }
+
+    // ---- Direct Messages & Group Chats ----
 
     pub fn list_dms(&self, user_id: &str) -> DbResult<Vec<DmConversation>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT c.id,
-                    u.id, u.username, u.display_name, u.avatar_color, u.created_at,
+            "SELECT c.id, c.kind, c.name, c.created_at,
                     (SELECT m.content FROM messages m
                      WHERE m.channel_id = c.id
                      ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS last_msg,
                     (SELECT m.created_at FROM messages m
                      WHERE m.channel_id = c.id
-                     ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS last_msg_at,
-                    c.created_at
-             FROM dm_participants dp1
-             JOIN dm_participants dp2 ON dp1.channel_id = dp2.channel_id AND dp2.user_id != dp1.user_id
-             JOIN channels c ON c.id = dp1.channel_id AND c.kind = 'dm'
-             JOIN users u ON u.id = dp2.user_id
-             WHERE dp1.user_id = ?1
+                     ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS last_msg_at
+             FROM dm_participants dp
+             JOIN channels c ON c.id = dp.channel_id AND c.kind IN ('dm', 'group_dm')
+             WHERE dp.user_id = ?1
              ORDER BY COALESCE(last_msg_at, c.created_at) DESC",
         )?;
-        let rows = stmt
+        let rows: Vec<(String, String, String, i64, Option<String>, Option<i64>)> = stmt
             .query_map(params![user_id], |r| {
-                Ok(DmConversation {
-                    channel_id: r.get(0)?,
-                    peer: UserPublic {
-                        id: r.get(1)?,
-                        username: r.get(2)?,
-                        display_name: r.get(3)?,
-                        avatar_color: r.get(4)?,
-                        created_at: r.get(5)?,
-                        online: false,
-                    },
-                    last_message: r.get(6)?,
-                    last_message_at: r.get(7)?,
-                })
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (channel_id, kind, name, _created_at, last_message, last_message_at) in rows {
+            let members = get_dm_members_with_conn(&conn, &channel_id)?;
+            let peer = members
+                .iter()
+                .find(|u| u.id != user_id)
+                .or_else(|| members.first())
+                .cloned();
+            let Some(peer) = peer else {
+                continue;
+            };
+            let is_group = kind == "group_dm";
+            let group_name = if is_group {
+                let t = name.trim();
+                if t.is_empty() {
+                    Some(default_group_name(&members, user_id))
+                } else {
+                    Some(t.to_string())
+                }
+            } else {
+                None
+            };
+            out.push(DmConversation {
+                channel_id,
+                peer,
+                last_message,
+                last_message_at,
+                is_group,
+                name: group_name,
+                members,
+            });
+        }
+        Ok(out)
     }
 
     pub fn get_or_create_dm(&self, user_id: &str, target_username: &str) -> DbResult<DmConversation> {
@@ -1526,6 +1732,7 @@ impl Database {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let members = get_dm_members_with_conn(&tx, &channel_id)?;
 
         tx.commit()?;
 
@@ -1534,7 +1741,220 @@ impl Database {
             peer: peer.into_public(false),
             last_message: last.as_ref().map(|(c, _)| c.clone()),
             last_message_at: last.map(|(_, ts)| ts),
+            is_group: false,
+            name: None,
+            members,
         })
+    }
+
+    pub fn create_group_dm(
+        &self,
+        creator_id: &str,
+        name: Option<&str>,
+        usernames: &[String],
+    ) -> DbResult<(DmConversation, Vec<String>)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let mut member_ids: Vec<String> = vec![creator_id.to_string()];
+        for raw in usernames {
+            let uname = raw.trim().trim_start_matches('@');
+            if uname.is_empty() {
+                continue;
+            }
+            let u = tx
+                .query_row(
+                    "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                     FROM users WHERE username = ?1 COLLATE NOCASE",
+                    params![uname],
+                    row_to_user,
+                )
+                .optional()?
+                .ok_or_else(|| DbError::BadRequest(format!("No user found named @{uname}")))?;
+            if !member_ids.contains(&u.id) {
+                member_ids.push(u.id);
+            }
+        }
+        if member_ids.len() < 2 {
+            return Err(DbError::BadRequest(
+                "Add at least one friend to create a group chat".into(),
+            ));
+        }
+        if member_ids.len() > 25 {
+            return Err(DbError::BadRequest(
+                "Group chats support up to 25 members".into(),
+            ));
+        }
+
+        let channel_id = Uuid::new_v4().to_string();
+        let created_at = now_ms();
+        let clean_name = name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+        tx.execute(
+            "INSERT INTO channels (id, squad_id, name, kind, position, created_at)
+             VALUES (?1, NULL, ?2, 'group_dm', 0, ?3)",
+            params![channel_id, clean_name, created_at],
+        )?;
+        for uid in &member_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO dm_participants (channel_id, user_id) VALUES (?1, ?2)",
+                params![channel_id, uid],
+            )?;
+        }
+
+        let members = get_dm_members_with_conn(&tx, &channel_id)?;
+        let peer = members
+            .iter()
+            .find(|u| u.id != creator_id)
+            .or_else(|| members.first())
+            .cloned()
+            .ok_or(DbError::NotFound("Group members not found"))?;
+        let display_name = if clean_name.is_empty() {
+            default_group_name(&members, creator_id)
+        } else {
+            clean_name.to_string()
+        };
+
+        tx.commit()?;
+
+        Ok((
+            DmConversation {
+                channel_id,
+                peer,
+                last_message: None,
+                last_message_at: None,
+                is_group: true,
+                name: Some(display_name),
+                members,
+            },
+            member_ids,
+        ))
+    }
+
+    pub fn update_group_dm(
+        &self,
+        channel_id: &str,
+        requester_id: &str,
+        name: &str,
+    ) -> DbResult<(DmConversation, Vec<String>)> {
+        let conn = self.conn.lock();
+        let ch = conn
+            .query_row(
+                "SELECT id, squad_id, name, kind, position, created_at FROM channels WHERE id = ?1",
+                params![channel_id],
+                row_to_channel,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("Group chat not found"))?;
+        if ch.kind != ChannelKind::GroupDm {
+            return Err(DbError::BadRequest("Only group chats can be renamed".into()));
+        }
+        let allowed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dm_participants WHERE channel_id = ?1 AND user_id = ?2)",
+            params![channel_id, requester_id],
+            |r| r.get(0),
+        )?;
+        if !allowed {
+            return Err(DbError::Forbidden("Not a member of this group chat"));
+        }
+        conn.execute(
+            "UPDATE channels SET name = ?1 WHERE id = ?2",
+            params![name, channel_id],
+        )?;
+        build_group_conversation_with_conn(&conn, channel_id, requester_id)
+    }
+
+    pub fn add_group_dm_member(
+        &self,
+        channel_id: &str,
+        requester_id: &str,
+        target_username: &str,
+    ) -> DbResult<(DmConversation, Vec<String>)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let ch = tx
+            .query_row(
+                "SELECT id, squad_id, name, kind, position, created_at FROM channels WHERE id = ?1",
+                params![channel_id],
+                row_to_channel,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("Group chat not found"))?;
+        if ch.kind != ChannelKind::GroupDm {
+            return Err(DbError::BadRequest(
+                "Cannot add members to a 1-on-1 DM".into(),
+            ));
+        }
+        let allowed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dm_participants WHERE channel_id = ?1 AND user_id = ?2)",
+            params![channel_id, requester_id],
+            |r| r.get(0),
+        )?;
+        if !allowed {
+            return Err(DbError::Forbidden("Not a member of this group chat"));
+        }
+        let target = tx
+            .query_row(
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                 FROM users WHERE username = ?1 COLLATE NOCASE",
+                params![target_username.trim().trim_start_matches('@')],
+                row_to_user,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("No user found with that username"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO dm_participants (channel_id, user_id) VALUES (?1, ?2)",
+            params![channel_id, target.id],
+        )?;
+        let res = build_group_conversation_with_conn(&tx, channel_id, requester_id)?;
+        tx.commit()?;
+        Ok(res)
+    }
+
+    pub fn leave_group_dm(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+    ) -> DbResult<Option<(DmConversation, Vec<String>)>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let ch = tx
+            .query_row(
+                "SELECT id, squad_id, name, kind, position, created_at FROM channels WHERE id = ?1",
+                params![channel_id],
+                row_to_channel,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("Group chat not found"))?;
+        if ch.kind != ChannelKind::GroupDm {
+            return Err(DbError::BadRequest("Cannot leave a 1-on-1 DM".into()));
+        }
+        let deleted = tx.execute(
+            "DELETE FROM dm_participants WHERE channel_id = ?1 AND user_id = ?2",
+            params![channel_id, user_id],
+        )?;
+        if deleted == 0 {
+            return Err(DbError::Forbidden("Not a member of this group chat"));
+        }
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM dm_participants WHERE channel_id = ?1",
+            params![channel_id],
+            |r| r.get(0),
+        )?;
+        let res = if remaining == 0 {
+            tx.execute("DELETE FROM channels WHERE id = ?1", params![channel_id])?;
+            None
+        } else {
+            let first_uid: String = tx.query_row(
+                "SELECT user_id FROM dm_participants WHERE channel_id = ?1 LIMIT 1",
+                params![channel_id],
+                |r| r.get(0),
+            )?;
+            Some(build_group_conversation_with_conn(
+                &tx, channel_id, &first_uid,
+            )?)
+        };
+        tx.commit()?;
+        Ok(res)
     }
 
     // ---- Users Search, Friends & Direct Username Squad Invites ----
@@ -2021,12 +2441,144 @@ fn get_clip_with_conn(
     })
 }
 
+fn get_dm_members_with_conn(conn: &Connection, channel_id: &str) -> DbResult<Vec<UserPublic>> {
+    let mut stmt = conn.prepare(
+        "SELECT u.id, u.username, u.display_name, u.password_hash, u.avatar_color, u.created_at
+         FROM dm_participants dp
+         JOIN users u ON u.id = dp.user_id
+         WHERE dp.channel_id = ?1
+         ORDER BY u.display_name COLLATE NOCASE ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![channel_id], row_to_user)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows.into_iter().map(|u| u.into_public(false)).collect())
+}
+
+fn default_group_name(members: &[UserPublic], viewer_id: &str) -> String {
+    let others: Vec<&str> = members
+        .iter()
+        .filter(|u| u.id != viewer_id)
+        .map(|u| u.display_name.as_str())
+        .collect();
+    if others.is_empty() {
+        "Group Chat".into()
+    } else if others.len() <= 3 {
+        others.join(", ")
+    } else {
+        format!("{}, {} +{}", others[0], others[1], others.len() - 2)
+    }
+}
+
+fn build_group_conversation_with_conn(
+    conn: &Connection,
+    channel_id: &str,
+    viewer_id: &str,
+) -> DbResult<(DmConversation, Vec<String>)> {
+    let name: String = conn
+        .query_row(
+            "SELECT name FROM channels WHERE id = ?1",
+            params![channel_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(DbError::NotFound("Group chat not found"))?;
+    let last: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT content, created_at FROM messages
+             WHERE channel_id = ?1
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![channel_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let members = get_dm_members_with_conn(conn, channel_id)?;
+    let member_ids: Vec<String> = members.iter().map(|u| u.id.clone()).collect();
+    let peer = members
+        .iter()
+        .find(|u| u.id != viewer_id)
+        .or_else(|| members.first())
+        .cloned()
+        .ok_or(DbError::NotFound("Group members not found"))?;
+    let display_name = {
+        let t = name.trim();
+        if t.is_empty() {
+            default_group_name(&members, viewer_id)
+        } else {
+            t.to_string()
+        }
+    };
+    Ok((
+        DmConversation {
+            channel_id: channel_id.to_string(),
+            peer,
+            last_message: last.as_ref().map(|(c, _)| c.clone()),
+            last_message_at: last.map(|(_, ts)| ts),
+            is_group: true,
+            name: Some(display_name),
+            members,
+        },
+        member_ids,
+    ))
+}
+
+fn get_message_reactions(
+    conn: &Connection,
+    message_id: &str,
+    viewer_id: Option<&str>,
+) -> DbResult<Vec<ReactionSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT emoji, user_id FROM message_reactions
+         WHERE message_id = ?1
+         ORDER BY created_at ASC",
+    )?;
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, (i64, bool)> = HashMap::new();
+    let rows = stmt.query_map(params![message_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (emoji, uid) = row?;
+        let entry = counts.entry(emoji.clone()).or_insert_with(|| {
+            order.push(emoji);
+            (0, false)
+        });
+        entry.0 += 1;
+        if viewer_id.is_some_and(|v| v == uid) {
+            entry.1 = true;
+        }
+    }
+    Ok(order
+        .into_iter()
+        .map(|emoji| {
+            let (count, reacted_by_me) = counts.remove(&emoji).unwrap_or((0, false));
+            ReactionSummary {
+                emoji,
+                count,
+                reacted_by_me,
+            }
+        })
+        .collect())
+}
+
 fn get_message_with_conn(
     conn: &Connection,
     msg_id: &str,
     viewer_id: Option<&str>,
 ) -> DbResult<ChatMessage> {
-    let (id, channel_id, author_id, author_name, author_color, content, clip_id, attachment_id, created_at): (
+    let (
+        id,
+        channel_id,
+        author_id,
+        author_name,
+        author_color,
+        content,
+        clip_id,
+        attachment_id,
+        created_at,
+        edited_at,
+        reply_to_id,
+    ): (
         String,
         String,
         String,
@@ -2036,10 +2588,12 @@ fn get_message_with_conn(
         Option<String>,
         Option<String>,
         i64,
+        Option<i64>,
+        Option<String>,
     ) = conn
         .query_row(
             "SELECT m.id, m.channel_id, m.author_id, u.display_name, u.avatar_color,
-                    m.content, m.clip_id, m.attachment_id, m.created_at
+                    m.content, m.clip_id, m.attachment_id, m.created_at, m.edited_at, m.reply_to_id
              FROM messages m
              JOIN users u ON u.id = m.author_id
              WHERE m.id = ?1",
@@ -2055,6 +2609,8 @@ fn get_message_with_conn(
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
                 ))
             },
         )
@@ -2088,6 +2644,38 @@ fn get_message_with_conn(
         None => None,
     };
 
+    let (reply_to_author, reply_to_preview) = match reply_to_id.as_deref() {
+        Some(rid) => conn
+            .query_row(
+                "SELECT u.display_name, m.content, m.clip_id, m.attachment_id
+                 FROM messages m
+                 JOIN users u ON u.id = m.author_id
+                 WHERE m.id = ?1",
+                params![rid],
+                |r| {
+                    let author: String = r.get(0)?;
+                    let body: String = r.get(1)?;
+                    let cid: Option<String> = r.get(2)?;
+                    let aid: Option<String> = r.get(3)?;
+                    let preview = if !body.trim().is_empty() {
+                        body.chars().take(120).collect::<String>()
+                    } else if cid.is_some() {
+                        "Shared a clip".into()
+                    } else if aid.is_some() {
+                        "Shared an attachment".into()
+                    } else {
+                        String::new()
+                    };
+                    Ok((Some(author), Some(preview)))
+                },
+            )
+            .optional()?
+            .unwrap_or((None, None)),
+        None => (None, None),
+    };
+
+    let reactions = get_message_reactions(conn, &id, viewer_id)?;
+
     Ok(ChatMessage {
         id,
         channel_id,
@@ -2099,5 +2687,10 @@ fn get_message_with_conn(
         clip,
         attachment,
         created_at,
+        edited_at,
+        reply_to_id,
+        reply_to_author,
+        reply_to_preview,
+        reactions,
     })
 }

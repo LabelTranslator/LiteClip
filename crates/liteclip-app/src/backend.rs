@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use liteclip_core::{
     ClipEntry, Config, Ffmpeg, Library, MedalClip, TimelineData, clock, medal, updater, win32,
@@ -70,9 +71,17 @@ pub struct AppBackend {
     pub medal_job: Mutex<Option<MedalJobStatus>>,
     pub medal_cancel: Arc<AtomicBool>,
 
-    // Progress deduplication + Auto-updater
+    // Progress deduplication + Auto-updater + in-flight save job tracker
     pub last_progress: Mutex<HashMap<String, String>>,
     pub update_banner: Mutex<Option<UpdateBanner>>,
+    pub active_save_jobs: Arc<AtomicUsize>,
+}
+
+pub struct SaveJobGuard(Arc<AtomicUsize>);
+impl Drop for SaveJobGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl AppBackend {
@@ -127,6 +136,7 @@ impl AppBackend {
             medal_cancel: Arc::new(AtomicBool::new(false)),
             last_progress: Mutex::new(HashMap::new()),
             update_banner: Mutex::new(None),
+            active_save_jobs: Arc::new(AtomicUsize::new(0)),
         });
 
         // Wire thumbnail-ready callback -> live `clipUpdated` push to UI.
@@ -154,6 +164,18 @@ impl AppBackend {
         std::thread::spawn(liteclip_core::share::clean_old);
 
         backend
+    }
+
+    pub fn track_save_job(&self) -> SaveJobGuard {
+        self.active_save_jobs.fetch_add(1, Ordering::AcqRel);
+        SaveJobGuard(Arc::clone(&self.active_save_jobs))
+    }
+
+    pub fn wait_for_save_jobs(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.active_save_jobs.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub fn send_js(&self, js: String) {
@@ -431,6 +453,7 @@ impl AppBackend {
         match &ev {
             ServerEvent::Authenticated { .. } => {
                 self.ws_connected.store(true, Ordering::Relaxed);
+                self.voice_rooms.lock().clear();
             }
             ServerEvent::VoiceJoined {
                 channel_id,
@@ -463,9 +486,12 @@ impl AppBackend {
             }
             ServerEvent::VoiceStateSnapshot { rooms } => {
                 let mut map = self.voice_rooms.lock();
-                map.clear();
                 for r in rooms {
-                    map.insert(r.channel_id.clone(), r.clone());
+                    if r.participants.is_empty() {
+                        map.remove(&r.channel_id);
+                    } else {
+                        map.insert(r.channel_id.clone(), r.clone());
+                    }
                 }
                 drop(map);
                 self.send_event("voiceState", self.voice_status_json());
@@ -646,20 +672,24 @@ impl AppBackend {
         let ffmpeg = self.ffmpeg_exe.lock().clone();
         let lib = Arc::clone(&self.library);
         let b = Arc::clone(self);
+        let save_guard = self.track_save_job();
         self.recorder.lock().save_clip(
             cfg,
             ffmpeg,
             lib,
             hk.full,
             hk.seconds,
-            move |res| match res {
-                Ok((_, label)) => {
-                    b.send_event("clipsChanged", json!({}));
-                    b.emit_state();
-                    b.toast(format!("Clip saved ({label})"), "success");
-                }
-                Err(e) => {
-                    b.toast(e, "error");
+            move |res| {
+                let _guard = save_guard;
+                match res {
+                    Ok((_, label)) => {
+                        b.send_event("clipsChanged", json!({}));
+                        b.emit_state();
+                        b.toast(format!("Clip saved ({label})"), "success");
+                    }
+                    Err(e) => {
+                        b.toast(e, "error");
+                    }
                 }
             },
         );
@@ -757,12 +787,30 @@ pub fn encode_path_segment(s: &str) -> String {
     out
 }
 
+fn file_cache_bust(path: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let size = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("?v={size}_{mtime_ms}")
+}
+
 pub fn clip_to_json(c: &ClipEntry) -> Value {
-    let thumb = c
-        .thumb_path
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .map(|n| format!("https://thumbs.liteclip/{}", encode_path_segment(&n.to_string_lossy())));
+    let url_v = file_cache_bust(&c.path);
+    let thumb = c.thumb_path.as_ref().and_then(|p| {
+        let name = p.file_name()?;
+        Some(format!(
+            "https://thumbs.liteclip/{}{}",
+            encode_path_segment(&name.to_string_lossy()),
+            file_cache_bust(p),
+        ))
+    });
     let link = c.link_url.as_ref().map(|url| {
         json!({
             "url": url,
@@ -783,7 +831,7 @@ pub fn clip_to_json(c: &ClipEntry) -> Value {
     json!({
         "id": c.id,
         "title": c.title,
-        "url": format!("https://clips.liteclip/{}", encode_path_segment(&c.id)),
+        "url": format!("https://clips.liteclip/{}{}", encode_path_segment(&c.id), url_v),
         "thumb": thumb,
         "created": c.created,
         "size": c.size,
@@ -800,25 +848,26 @@ pub fn clip_to_json(c: &ClipEntry) -> Value {
 }
 
 pub fn timeline_to_json(tl: &TimelineData) -> Value {
-    let strip = tl
-        .strip_path
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .map(|n| format!("https://thumbs.liteclip/{}", encode_path_segment(&n.to_string_lossy())));
+    let strip = tl.strip_path.as_ref().and_then(|p| {
+        let name = p.file_name()?;
+        Some(format!(
+            "https://thumbs.liteclip/{}{}",
+            encode_path_segment(&name.to_string_lossy()),
+            file_cache_bust(p),
+        ))
+    });
     let tracks: Vec<Value> = tl
         .tracks
         .iter()
         .map(|t| {
-            let url = t
-                .stem_path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .map(|n| {
-                    format!(
-                        "https://preview.liteclip/{}",
-                        encode_path_segment(&n.to_string_lossy())
-                    )
-                });
+            let url = t.stem_path.as_ref().and_then(|p| {
+                let name = p.file_name()?;
+                Some(format!(
+                    "https://preview.liteclip/{}{}",
+                    encode_path_segment(&name.to_string_lossy()),
+                    file_cache_bust(p),
+                ))
+            });
             json!({
                 "index": t.index,
                 "name": t.name,

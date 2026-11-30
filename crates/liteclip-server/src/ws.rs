@@ -242,6 +242,7 @@ fn handle_client_event(
             content,
             clip_id,
             attachment_id,
+            reply_to_id,
         } => {
             if let Err(err) = state.db.user_has_channel_access(&channel_id, user_id) {
                 send_db_err(state, conn_id, err);
@@ -272,6 +273,7 @@ fn handle_client_event(
                 trimmed,
                 clip_id.as_deref(),
                 attachment_id.as_deref(),
+                reply_to_id.as_deref(),
             ) {
                 Ok(message) => {
                     state.broadcast_to_channel(
@@ -318,7 +320,10 @@ fn handle_client_event(
                     return;
                 }
             };
-            if channel.kind != ChannelKind::Voice && channel.kind != ChannelKind::Dm {
+            if !matches!(
+                channel.kind,
+                ChannelKind::Voice | ChannelKind::Dm | ChannelKind::GroupDm
+            ) {
                 state.ws_hub.send_to_conn(
                     conn_id,
                     &ServerEvent::Error {
@@ -330,6 +335,10 @@ fn handle_client_event(
             let Ok(Some(fresh_user)) = state.db.get_user_by_id(user_id) else {
                 return;
             };
+            let caller_pub = fresh_user.clone().into_public(true);
+            let is_dm_call = matches!(channel.kind, ChannelKind::Dm | ChannelKind::GroupDm);
+            let is_group = channel.kind == ChannelKind::GroupDm;
+            let ch_name = channel.name.clone();
 
             let outcome = state.voice_hub.join_room(VoiceJoinParams {
                 conn_id,
@@ -356,6 +365,8 @@ fn handle_client_event(
                 );
             }
 
+            let is_new_call = is_dm_call && outcome.participants.len() == 1;
+
             state.ws_hub.send_to_conn(
                 conn_id,
                 &ServerEvent::VoiceJoined {
@@ -375,6 +386,24 @@ fn handle_client_event(
                 },
                 Some(conn_id),
             );
+
+            if is_new_call {
+                let channel_name = if is_group && !ch_name.trim().is_empty() {
+                    ch_name
+                } else {
+                    caller_pub.display_name.clone()
+                };
+                state.broadcast_to_channel(
+                    &channel_id,
+                    &ServerEvent::IncomingCall {
+                        channel_id: channel_id.clone(),
+                        channel_name,
+                        is_group,
+                        caller: caller_pub,
+                    },
+                    Some(conn_id),
+                );
+            }
         }
 
         ClientEvent::LeaveVoice => {
@@ -389,6 +418,28 @@ fn handle_client_event(
                     None,
                 );
             }
+        }
+
+        ClientEvent::DeclineCall { channel_id } => {
+            if state.db.user_has_channel_access(&channel_id, user_id).is_err() {
+                return;
+            }
+            let display_name = state
+                .db
+                .get_user_by_id(user_id)
+                .ok()
+                .flatten()
+                .map(|u| u.display_name)
+                .unwrap_or_default();
+            state.broadcast_to_channel(
+                &channel_id,
+                &ServerEvent::CallDeclined {
+                    channel_id: channel_id.clone(),
+                    user_id: user_id.to_string(),
+                    display_name,
+                },
+                Some(conn_id),
+            );
         }
 
         ClientEvent::UpdateVoiceState {

@@ -982,6 +982,7 @@ async fn test_4_dms_and_attachments() {
             content: "Check out this file".into(),
             clip_id: None,
             attachment_id: Some(att.id.clone()),
+            reply_to_id: None,
         })
         .send()
         .await
@@ -1039,6 +1040,7 @@ async fn test_4_dms_and_attachments() {
             content: "Got it, thanks!".into(),
             clip_id: None,
             attachment_id: None,
+            reply_to_id: None,
         })
         .send()
         .await
@@ -1211,6 +1213,7 @@ async fn test_5_realtime_ws_chat_presence_and_voice_udp_ws_bridge() {
             content: "Hop in Lounge!".into(),
             clip_id: None,
             attachment_id: None,
+            reply_to_id: None,
         },
     )
     .await;
@@ -1709,5 +1712,312 @@ async fn public_download_landing_and_redirect() {
         "https://github.com/LabelTranslator/LiteClip/releases/latest/download/LiteClip.exe"
     );
 
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_dms_calling_rich_chat_and_server_settings() {
+    let h = TestHarness::start().await;
+    let alice = h.register("alice_g", "pass1234", Some("Alice")).await;
+    let bob = h.register("bob_g", "pass1234", Some("Bob")).await;
+    let carol = h.register("carol_g", "pass1234", Some("Carol")).await;
+
+    let (mut alice_ws, _) = connect_async(format!("{}?token={}", h.ws_url, alice.token))
+        .await
+        .unwrap();
+    let (mut bob_ws, _) = connect_async(format!("{}?token={}", h.ws_url, bob.token))
+        .await
+        .unwrap();
+    let (mut carol_ws, _) = connect_async(format!("{}?token={}", h.ws_url, carol.token))
+        .await
+        .unwrap();
+    let _ = recv_ws_event(&mut alice_ws).await;
+    let _ = recv_ws_event(&mut alice_ws).await;
+    let _ = recv_ws_event(&mut bob_ws).await;
+    let _ = recv_ws_event(&mut bob_ws).await;
+    let _ = recv_ws_event(&mut carol_ws).await;
+    let _ = recv_ws_event(&mut carol_ws).await;
+
+    // 1. Create Group DM with Alice + Bob, then add Carol & rename
+    let group: DmConversation = h
+        .client
+        .post(format!("{}/api/groups", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&liteclip_protocol::CreateGroupDmRequest {
+            name: Some("Late Night Queue".into()),
+            usernames: vec!["bob_g".into()],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(group.is_group);
+    assert_eq!(group.name.as_deref(), Some("Late Night Queue"));
+    assert_eq!(group.members.len(), 2);
+
+    let group_added: DmConversation = h
+        .client
+        .post(format!(
+            "{}/api/groups/{}/members",
+            h.base_url, group.channel_id
+        ))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&liteclip_protocol::AddGroupMemberRequest {
+            username: "carol_g".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(group_added.members.len(), 3);
+
+    let group_renamed: DmConversation = h
+        .client
+        .patch(format!("{}/api/groups/{}", h.base_url, group.channel_id))
+        .header(AUTHORIZATION, TestHarness::bearer(&bob.token))
+        .json(&liteclip_protocol::UpdateGroupDmRequest {
+            name: "Clutch Squad".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(group_renamed.name.as_deref(), Some("Clutch Squad"));
+
+    // Carol sees the group in /api/dms
+    let carol_dms: Vec<DmConversation> = h
+        .client
+        .get(format!("{}/api/dms", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&carol.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(carol_dms.len(), 1);
+    assert!(carol_dms[0].is_group);
+    assert_eq!(carol_dms[0].name.as_deref(), Some("Clutch Squad"));
+
+    // 2. Group Voice Call -> broadcasts IncomingCall to Bob & Carol!
+    send_ws_event(
+        &mut alice_ws,
+        &ClientEvent::JoinVoice {
+            channel_id: group.channel_id.clone(),
+            muted: false,
+            deafened: false,
+        },
+    )
+    .await;
+
+    recv_ws_matching(&mut bob_ws, |ev| match ev {
+        ServerEvent::IncomingCall {
+            channel_id,
+            channel_name,
+            is_group,
+            caller,
+        } if channel_id == group.channel_id
+            && is_group
+            && channel_name == "Clutch Squad"
+            && caller.username == "alice_g" =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // Carol declines call -> Alice receives CallDeclined
+    send_ws_event(
+        &mut carol_ws,
+        &ClientEvent::DeclineCall {
+            channel_id: group.channel_id.clone(),
+        },
+    )
+    .await;
+    recv_ws_matching(&mut alice_ws, |ev| match ev {
+        ServerEvent::CallDeclined {
+            channel_id,
+            user_id,
+            ..
+        } if channel_id == group.channel_id && user_id == carol.user.id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 3. Rich chat: send message, reply to it, edit it, react to it, delete it
+    let m1: ChatMessage = h
+        .client
+        .post(format!(
+            "{}/api/channels/{}/messages",
+            h.base_url, group.channel_id
+        ))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&SendMessageRequest {
+            content: "Who's down for Premier?".into(),
+            clip_id: None,
+            attachment_id: None,
+            reply_to_id: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let m2: ChatMessage = h
+        .client
+        .post(format!(
+            "{}/api/channels/{}/messages",
+            h.base_url, group.channel_id
+        ))
+        .header(AUTHORIZATION, TestHarness::bearer(&bob.token))
+        .json(&SendMessageRequest {
+            content: "I'm in!".into(),
+            clip_id: None,
+            attachment_id: None,
+            reply_to_id: Some(m1.id.clone()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m2.reply_to_id.as_deref(), Some(m1.id.as_str()));
+    assert_eq!(m2.reply_to_preview.as_deref(), Some("Who's down for Premier?"));
+
+    // Edit message
+    let m1_edited: ChatMessage = h
+        .client
+        .patch(format!("{}/api/messages/{}", h.base_url, m1.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&liteclip_protocol::EditMessageRequest {
+            content: "Who's down for Mirage Premier?".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m1_edited.content, "Who's down for Mirage Premier?");
+    assert!(m1_edited.edited_at.is_some());
+
+    // Bob cannot edit Alice's message
+    let forbidden_edit = h
+        .client
+        .patch(format!("{}/api/messages/{}", h.base_url, m1.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&bob.token))
+        .json(&liteclip_protocol::EditMessageRequest {
+            content: "hacked".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_edit.status(), StatusCode::FORBIDDEN);
+
+    // React to message
+    let reacts: Vec<ReactionSummary> = h
+        .client
+        .post(format!("{}/api/messages/{}/reactions", h.base_url, m1.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&bob.token))
+        .json(&ToggleReactionRequest {
+            emoji: "🔥".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reacts.len(), 1);
+    assert_eq!(reacts[0].count, 1);
+    assert!(reacts[0].reacted_by_me);
+
+    // Delete message
+    let del_msg = h
+        .client
+        .delete(format!("{}/api/messages/{}", h.base_url, m2.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&bob.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_msg.status(), StatusCode::NO_CONTENT);
+
+    // Carol leaves group
+    let leave_res = h
+        .client
+        .delete(format!(
+            "{}/api/groups/{}/leave",
+            h.base_url, group.channel_id
+        ))
+        .header(AUTHORIZATION, TestHarness::bearer(&carol.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leave_res.status(), StatusCode::NO_CONTENT);
+
+    // 4. Squad update + Channel rename
+    let sq: SquadDetail = h
+        .client
+        .post(format!("{}/api/squads", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&CreateSquadRequest {
+            name: "Alpha".into(),
+            icon_color: Some("#6366f1".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let updated_sq: Squad = h
+        .client
+        .patch(format!("{}/api/squads/{}", h.base_url, sq.squad.id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&liteclip_protocol::UpdateSquadRequest {
+            name: Some("Alpha Prime".into()),
+            icon_color: Some("#e5484d".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_sq.name, "Alpha Prime");
+    assert_eq!(updated_sq.icon_color, "#e5484d");
+
+    let ch = &sq.channels[0];
+    let renamed_ch: Channel = h
+        .client
+        .patch(format!(
+            "{}/api/squads/{}/channels/{}",
+            h.base_url, sq.squad.id, ch.id
+        ))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&liteclip_protocol::UpdateChannelRequest {
+            name: "announcements".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed_ch.name, "announcements");
+
+    let _ = alice_ws.close(None).await;
+    let _ = bob_ws.close(None).await;
+    let _ = carol_ws.close(None).await;
     h.server.shutdown().await;
 }

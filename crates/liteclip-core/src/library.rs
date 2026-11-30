@@ -926,6 +926,41 @@ impl Library {
         Ok(())
     }
 
+    /// Synchronously probes exact duration/resolution and generates a fresh thumbnail for `id`,
+    /// persisting `library.json` immediately so trim/replace returns complete fresh metadata.
+    pub fn refresh_clip_sync(
+        &self,
+        cfg: &Config,
+        ffmpeg_exe: &Path,
+        id: &str,
+    ) -> Result<ClipEntry> {
+        {
+            let mut slot = self.inner.ffmpeg_exe.lock();
+            if slot.is_none() {
+                *slot = Some(ffmpeg_exe.to_path_buf());
+            }
+        }
+        let stat = Self::stat_of(cfg, id)?;
+        {
+            let mut idx = self.inner.index.lock();
+            idx.ensure_loaded(&cfg.clips_folder);
+            let mut dirty = false;
+            let _ = idx.info_for(&stat, &mut dirty);
+            if let Some(info) = idx.get_mut_ci(&stat.name) {
+                let copy = info.clone();
+                self.delete_thumb_files(&copy);
+                info.thumb = None;
+                info.timeline = None;
+                info.size = 0;
+                info.mtime = 0;
+            }
+            idx.save();
+        }
+        let _ = self.make_thumb(cfg, &stat.name);
+        self.save(cfg);
+        self.get(cfg, &stat.name)
+    }
+
     /// Sends the clip to the system Recycle Bin and removes it from `library.json`.
     pub fn delete(&self, cfg: &Config, id: &str) -> Result<()> {
         let stat = Self::stat_of(cfg, id)?;

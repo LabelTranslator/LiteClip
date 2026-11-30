@@ -64,6 +64,11 @@ const ICONS = {
   paperclip: '<path d="m20 11.5-8.2 8.2a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 0 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.2-8.2"/>',
   download: '<path d="M12 4v11M7.5 11.5 12 16l4.5-4.5M4.5 19.5h15"/>',
   logout: '<path d="M15 4h3.5A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5H15M10 16l4-4-4-4M14 12H4"/>',
+  home: '<path d="M3.5 10.5 12 3.5l8.5 7M5.5 9.5V19a1.5 1.5 0 0 0 1.5 1.5h3.5v-5h3v5H17a1.5 1.5 0 0 0 1.5-1.5V9.5"/>',
+  reply: '<path d="M9 14 4 9l5-5"/><path d="M20 19v-5a5 5 0 0 0-5-5H4"/>',
+  smile: '<circle cx="12" cy="12" r="8.5"/><path d="M8.5 14.5a4.2 4.2 0 0 0 7 0"/><circle cx="9.2" cy="10" r=".8" fill="currentColor" stroke="none"/><circle cx="14.8" cy="10" r=".8" fill="currentColor" stroke="none"/>',
+  more: '<circle cx="6" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.4" fill="currentColor" stroke="none"/>',
+  crown: '<path d="M3.5 17.5 5 8.5l4.5 3.5L12 6.5l2.5 5.5L19 8.5l1.5 9z"/>',
 };
 const icon = (n, cls = '') => `<svg viewBox="0 0 24 24" class="${cls}" aria-hidden="true">${ICONS[n]}</svg>`;
 const LOGO = '<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13.5"/><circle cx="16" cy="16" r="7"/></svg>';
@@ -259,6 +264,7 @@ function renderJobs() {
   for (const el of E.grid.children) renderCardJob(el);
   if (S.view === 'clip') renderClipJobs();
   renderImportJob();
+  renderTrimJob();
 }
 function renderCardJob(el) {
   const j = [...S.jobs.values()].find(j => j.id != null && j.id === el.dataset.id);
@@ -277,6 +283,16 @@ function renderImportJob() {
     E.toasts.append(importToast);
   }
   setProgress(importToast, j);
+}
+let trimToast = null;
+function renderTrimJob() {
+  const j = [...S.jobs.values()].find(x => x.task === 'trim' && (S.view !== 'clip' || S.current !== x.id));
+  if (!j?.text) { if (trimToast) { dismiss(trimToast); trimToast = null; } return; }
+  if (!trimToast) {
+    trimToast = h(`<div class="toast jobtoast"><div><span class="spinner"></span><span class="job-text"></span></div><div class="progress"><i></i></div></div>`);
+    E.toasts.append(trimToast);
+  }
+  setProgress(trimToast, j);
 }
 
 /* ---------- sidebar ---------- */
@@ -306,6 +322,10 @@ E.recPill.addEventListener('click', async () => {
 
 /* ---------- views ---------- */
 function show(view) {
+  if (view === 'friends') {
+    window.__socialOpenHome?.('friends');
+    view = 'squads';
+  }
   closeMenu();
   stopHover();
   const prev = S.view;
@@ -318,7 +338,6 @@ function show(view) {
   E.viewLibrary.hidden = !list;
   E.viewClip.hidden = view !== 'clip';
   E.viewSquads.hidden = view !== 'squads';
-  E.viewFriends.hidden = view !== 'friends';
   E.viewSettings.hidden = view !== 'settings';
   for (const b of $$('.nav-item')) b.classList.toggle('active', b.dataset.nav === (view === 'clip' ? S.listView : view));
   if (list) {
@@ -437,10 +456,12 @@ E.empty.addEventListener('click', e => {
 /* hover preview: one muted looping <video> at a time */
 function startHover(card) {
   stopHover();
+  const c0 = byId(card.dataset.id);
+  if (c0 && busyClip(c0.id)) return;
   hover.card = card;
   hover.timer = setTimeout(() => {
     const c = byId(card.dataset.id);
-    if (!c?.url || !card.isConnected) return;
+    if (!c?.url || !card.isConnected || busyClip(c.id)) return;
     const v = document.createElement('video');
     Object.assign(v, { muted: true, loop: true, playsInline: true, preload: 'auto', src: c.url });
     v.addEventListener('playing', () => v.classList.add('on'), { once: true });
@@ -632,7 +653,7 @@ const video = E.video;
 const r3 = v => Math.round(v * 1000) / 1000;
 const CV = {
   url: null, trim: null, trimD: 0, drag: null, editing: false, titleBusy: false, titleErr: false, discord: null, discordTimer: 0,
-  expiry: '24h', idleTimer: 0, raf: 0, wasPlaying: false, skipAutoTrim: false, copyingId: null,
+  expiry: '24h', idleTimer: 0, raf: 0, wasPlaying: false, skipAutoTrim: false, copyingId: null, reopenAfterTrim: null,
   vol: 1, muted: false,
   tl: null, tlSeq: 0, strip: null, tlSig: '', audioDomSig: '',
   discordCollapsed: false, discordPreMute: null,
@@ -644,10 +665,27 @@ const AUDIO = {
   active: false, saveTimer: 0, dirtySave: null,
 };
 
+function releaseClipMedia() {
+  stopHover();
+  destroyStems();
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+  CV.url = null;
+}
+
 function openClip(id) {
   const c = byId(id);
   if (!c) return;
-  if (S.view === 'clip') {
+  if (jobFor('trim', id)) {
+    CV.reopenAfterTrim = id;
+    toast('Saving trim… opening as soon as it finishes', 'info');
+    return;
+  }
+  CV.reopenAfterTrim = null;
+  if (S.view === 'clip' && S.current && S.current !== id) {
+    leaveClip(false);
+  } else if (S.view === 'clip') {
     endTitleEdit();
     flushAudioMix();
     destroyStems();
@@ -676,10 +714,7 @@ function leaveClip(fromWindowClose = false) {
 
   resetEditor();
   if (document.fullscreenElement) document.exitFullscreen();
-  video.pause();
-  video.removeAttribute('src');
-  video.load();
-  CV.url = null;
+  releaseClipMedia();
   cancelAnimationFrame(CV.raf);
   document.title = 'LiteClip';
 
@@ -697,16 +732,25 @@ window.__onWindowClosing = () => {
       call('saveSettings', { settings: SET.draft }).catch(() => {});
     }
   }
+  setTimeout(() => { call('windowClosingAck').catch(() => {}); }, 30);
 };
 
 async function autoTrimClip(id, start, end, mix, flushP) {
   try {
     await flushP;
+    // Brief settle so Edge WebView2 releases the Windows .mp4 file handle before FFmpeg replaces it.
+    await new Promise(r => setTimeout(r, 80));
     const res = await runJob('trim', id, 'trim', { id, start, end, mix, mode: 'replace' }, { text: 'Saving trim…' });
     upsert(res, id);
-    toast('Clip trimmed', 'success');
-    if (S.view === 'clip' && S.current === res.id) openClip(res.id);
-  } catch (e) { toast('Trim failed: ' + e.message, 'error'); }
+    toast('Trim saved', 'success');
+    if (CV.reopenAfterTrim === id || (S.view === 'clip' && S.current === res.id)) {
+      CV.reopenAfterTrim = null;
+      openClip(res.id);
+    }
+  } catch (e) {
+    if (CV.reopenAfterTrim === id) CV.reopenAfterTrim = null;
+    toast('Trim failed: ' + e.message, 'error');
+  }
 }
 
 function renderClip() {
@@ -1506,6 +1550,8 @@ function renderTrim() {
   E.editor.classList.toggle('whole', whole);
   E.trimReset.hidden = whole;
   E.trimReset.disabled = busy;
+  E.trimSaveNow.hidden = whole || busy;
+  E.trimSaveNow.disabled = busy;
   E.trimHint.hidden = whole || busy;
   E.actSaveCopy.disabled = whole || busy;
   E.actSaveCopy.title = whole ? 'Drag the trim handles to save a trimmed copy' : 'Save trimmed range as a new clip (keeps original)';
@@ -1584,6 +1630,28 @@ async function runSaveCopy() {
   } catch (e) { toast(e.message, 'error'); }
   finally { CV.copyingId = null; renderClipJobs(); }
 }
+async function runSaveTrimNow() {
+  const c = byId(S.current), tr = CV.trim;
+  if (!c || !tr || isWhole() || jobFor('trim', c.id)) return;
+  const start = r3(tr.start), end = r3(tr.end);
+  const mixSnapshot = serializeMix();
+  await flushAudioMix();
+  releaseClipMedia();
+  await new Promise(r => setTimeout(r, 80));
+  try {
+    const res = await runJob('trim', c.id, 'trim', { id: c.id, start, end, mix: mixSnapshot, mode: 'replace' }, { text: 'Saving trim…' });
+    upsert(res, c.id);
+    toast('Trim saved', 'success');
+    if (S.view === 'clip' && S.current === res.id) {
+      CV.skipAutoTrim = true;
+      openClip(res.id);
+    }
+  } catch (e) {
+    toast('Trim failed: ' + e.message, 'error');
+    if (S.view === 'clip' && S.current === c.id) loadPlayer(c, false);
+  }
+}
+E.trimSaveNow.addEventListener('click', runSaveTrimNow);
 E.trimReset.addEventListener('click', () => { const d = dur(); if (d) { CV.trim = { start: 0, end: d }; renderTrim(); } });
 E.audioReset.addEventListener('click', () => {
   const c = current();
@@ -2216,7 +2284,7 @@ setPlayIcon();
 E.fsBtn.innerHTML = icon('expand');
 renderSortLabel();
 window.LC = {
-  $, $$, E, S, SET, CV, isNative,
+  $, $$, E, S, SET, CV, isNative, store,
   call, runJob, icon, LOGO, esc, h, clamp, plural,
   fmtDate, fmtDur, fmtTime, fmtSize,
   openModal, confirmDialog, openMenu, closeMenu, dropdown, setDropLabel,
@@ -2290,7 +2358,7 @@ function createMock() {
     return { state: 'connected', text: `Connected · ${squadPeers.length} friends online: ${squadPeers.join(', ')}`, peers: [...squadPeers] };
   };
   const state = {
-    version: '1.0.8', recording: { state: 'recording', text: recText() }, encoder: 'NVIDIA', storage: { usedBytes: 0, capBytes: 0 }, settings, medal: null,
+    version: '2.2.0', recording: { state: 'recording', text: recText() }, encoder: 'NVIDIA', storage: { usedBytes: 0, capBytes: 0 }, settings, medal: null,
     squad: buildSquadState(),
     display: { refreshHz: 270, matchFps: 135 },
   };
@@ -2411,6 +2479,7 @@ function createMock() {
       state.recording = paused ? { state: 'paused', text: 'Paused' } : { state: 'recording', text: recText() };
       return usage();
     },
+    windowClosingAck: () => null,
   };
   // timeline: a sprite of fake frames + made-up audio peaks (a few clips have no strip, one track or no audio)
   const timelines = new Map();

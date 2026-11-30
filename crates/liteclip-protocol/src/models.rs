@@ -66,6 +66,12 @@ pub struct CreateSquadRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateSquadRequest {
+    pub name: Option<String>,
+    pub icon_color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinSquadRequest {
     pub invite_code: String,
 }
@@ -95,6 +101,7 @@ pub enum ChannelKind {
     Text,
     Voice,
     Dm,
+    GroupDm,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +118,11 @@ pub struct Channel {
 pub struct CreateChannelRequest {
     pub name: String,
     pub kind: ChannelKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateChannelRequest {
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +236,16 @@ pub struct ChatMessage {
     pub clip: Option<SquadClip>,
     pub attachment: Option<MessageAttachment>,
     pub created_at: i64,
+    #[serde(default)]
+    pub edited_at: Option<i64>,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_author: Option<String>,
+    #[serde(default)]
+    pub reply_to_preview: Option<String>,
+    #[serde(default)]
+    pub reactions: Vec<ReactionSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,6 +255,13 @@ pub struct SendMessageRequest {
     pub clip_id: Option<String>,
     #[serde(default)]
     pub attachment_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditMessageRequest {
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,10 +270,33 @@ pub struct DmConversation {
     pub peer: UserPublic,
     pub last_message: Option<String>,
     pub last_message_at: Option<i64>,
+    #[serde(default)]
+    pub is_group: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub members: Vec<UserPublic>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateDmRequest {
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGroupDmRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub usernames: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateGroupDmRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddGroupMemberRequest {
     pub username: String,
 }
 

@@ -272,6 +272,7 @@ async fn live_cloudflare_full_stack_e2e() {
                 content: "Calling you in DM!".into(),
                 clip_id: None,
                 attachment_id: None,
+                reply_to_id: None,
             },
         )
         .await

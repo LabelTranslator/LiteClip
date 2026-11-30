@@ -17,7 +17,6 @@
       <button class="nav-item active" data-nav="library"><svg data-i="grid"></svg>Clips<span class="count" id="countAll"></span></button>
       <button class="nav-item" data-nav="favorites"><svg data-i="star"></svg>Favorites<span class="count" id="countFav"></span></button>
       <button class="nav-item" data-nav="squads"><svg data-i="users"></svg>Squads<span class="count" id="countSquads"></span></button>
-      <button class="nav-item" data-nav="friends"><svg data-i="userPlus"></svg>Friends<span class="count" id="countFriends"></span></button>
       <button class="nav-item" data-nav="settings"><svg data-i="sliders"></svg>Settings</button>
     </nav>
     <div class="side-foot">
@@ -136,6 +135,7 @@
                 <div class="trim-actions">
                   <button class="btn btn-ghost" id="audioReset" hidden>Reset audio</button>
                   <button class="btn btn-ghost" id="trimReset" hidden>Reset trim</button>
+                  <button class="btn btn-primary" id="trimSaveNow" hidden>Save trim</button>
                 </div>
                 <div class="trim-status job" id="trimStatus" hidden><span class="job-text"></span><div class="progress"><i></i></div></div>
               </div>
@@ -181,39 +181,16 @@
       </div>
     </section>
 
-    <!-- Unified Squads (Clips, Albums, Text Channels, Voice Channels & DMs) -->
+    <!-- Unified Squads Hub (Home: Friends + DMs + Group Chats | Servers: Clips + Albums + Text + Voice) -->
     <section class="view" id="viewSquads" hidden>
       <div class="auth-wrap" id="squadsAuth" hidden></div>
       <div class="sq-layout" id="squadsWorkspace" hidden>
+        <nav class="sq-strip" id="sqStrip" aria-label="Servers and Home"></nav>
         <aside class="sq-rail">
-          <div class="sq-rail-top">
-            <button class="btn select sq-switcher" id="sqSwitchBtn" aria-haspopup="menu">
-              <span class="sq-switch-inner" id="sqSwitchLabel">Select a Squad</span>
-              <svg data-i="chevron" class="chev"></svg>
-            </button>
-            <button class="icon-btn sm" id="sqMoreBtn" title="Squad actions" aria-label="Squad actions" aria-haspopup="menu"><svg data-i="plus"></svg></button>
-          </div>
+          <div class="sq-rail-top" id="sqRailTop"></div>
           <div class="sq-rail-scroll" id="sqRailScroll"></div>
         </aside>
         <div class="sq-stage" id="sqStage"></div>
-      </div>
-    </section>
-
-    <!-- Friends -->
-    <section class="view" id="viewFriends" hidden>
-      <header class="topbar">
-        <h1 class="page-title"><span>Friends</span><span class="page-count" id="friendsCount"></span></h1>
-        <label class="search" id="friendSearchWrap">
-          <svg data-i="search"></svg>
-          <input id="friendSearch" type="search" placeholder="Add friend by @username" spellcheck="false" autocomplete="off">
-          <button class="icon-btn sm search-clear" id="friendSearchClear" aria-label="Clear search"><svg data-i="x"></svg></button>
-        </label>
-        <button class="btn btn-primary" id="friendAddQuickBtn"><svg data-i="userPlus"></svg>Add friend</button>
-        <button class="icon-btn" id="friendsRefreshBtn" title="Refresh friends" aria-label="Refresh friends"><svg data-i="refresh"></svg></button>
-      </header>
-      <div class="scroller" id="friendsScroller">
-        <div class="auth-wrap" id="friendsAuth" hidden></div>
-        <div class="friends-body" id="friendsBody" hidden></div>
       </div>
     </section>
 
@@ -411,6 +388,7 @@
     <p>MP4, MKV, MOV, WEBM and other video files</p>
   </div>
 </div>
+<div class="call-ring" id="callRing" hidden role="alertdialog" aria-label="Incoming call"></div>
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
 <script src="app.js"></script>

@@ -138,9 +138,10 @@ fn main() -> anyhow::Result<()> {
                         let _ = aw.webview.evaluate_script(
                             "window.__onWindowClosing && window.__onWindowClosing();",
                         );
+                        // Safety fallback in case page didn't send windowClosingAck in time
                         let p = proxy.clone();
                         std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(120));
+                            std::thread::sleep(Duration::from_millis(450));
                             let _ = p.send_event(UserEvent::CloseWindowNow);
                         });
                     }
@@ -244,6 +245,7 @@ fn main() -> anyhow::Result<()> {
                 if let Some(aw) = active.take() {
                     drop(aw);
                 }
+                backend.wait_for_save_jobs(Duration::from_secs(20));
                 backend.voice.leave_room();
                 backend.disconnect_ws();
                 backend.recorder.lock().stop();
@@ -287,6 +289,7 @@ fn main() -> anyhow::Result<()> {
                             if let Some(aw) = active.take() {
                                 drop(aw);
                             }
+                            backend.wait_for_save_jobs(Duration::from_secs(20));
                             backend.voice.leave_room();
                             backend.disconnect_ws();
                             backend.recorder.lock().stop();

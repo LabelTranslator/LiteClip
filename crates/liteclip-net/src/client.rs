@@ -7,12 +7,14 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use liteclip_protocol::{
-    AddFriendRequest, Album, AuthResponse, Channel, ChatMessage, ClientEvent, ClipComment,
-    CreateAlbumRequest, CreateChannelRequest, CreateCommentRequest, CreateDmRequest,
-    CreateSquadRequest, DmConversation, ErrorResponse, FriendEntry, HealthResponse,
-    InviteUserToSquadRequest, JoinSquadRequest, LoginRequest, MessageAttachment, ReactionSummary,
-    RegisterRequest, SendMessageRequest, ServerEvent, Squad, SquadClip, SquadDetail,
-    ToggleReactionRequest, UpdateAlbumRequest, UpdateProfileRequest, UserPublic,
+    AddFriendRequest, AddGroupMemberRequest, Album, AuthResponse, Channel, ChatMessage,
+    ClientEvent, ClipComment, CreateAlbumRequest, CreateChannelRequest, CreateCommentRequest,
+    CreateDmRequest, CreateGroupDmRequest, CreateSquadRequest, DmConversation, EditMessageRequest,
+    ErrorResponse, FriendEntry, HealthResponse, InviteUserToSquadRequest, JoinSquadRequest,
+    LoginRequest, MessageAttachment, ReactionSummary, RegisterRequest, SendMessageRequest,
+    ServerEvent, Squad, SquadClip, SquadDetail, ToggleReactionRequest, UpdateAlbumRequest,
+    UpdateChannelRequest, UpdateGroupDmRequest, UpdateProfileRequest, UpdateSquadRequest,
+    UserPublic,
 };
 use parking_lot::RwLock;
 use reqwest::multipart::{Form, Part};
@@ -250,6 +252,13 @@ impl SquadClient {
         self.send_json(req).await
     }
 
+    pub async fn update_squad(&self, squad_id: &str, body: UpdateSquadRequest) -> Result<Squad> {
+        let req = self
+            .request(Method::PATCH, &format!("/api/squads/{squad_id}"), true)
+            .json(&body);
+        self.send_json(req).await
+    }
+
     pub async fn leave_squad(&self, squad_id: &str) -> Result<()> {
         let req = self.request(
             Method::DELETE,
@@ -271,6 +280,24 @@ impl SquadClient {
                 true,
             )
             .json(&body);
+        self.send_json(req).await
+    }
+
+    pub async fn rename_channel(
+        &self,
+        squad_id: &str,
+        channel_id: &str,
+        name: &str,
+    ) -> Result<Channel> {
+        let req = self
+            .request(
+                Method::PATCH,
+                &format!("/api/squads/{squad_id}/channels/{channel_id}"),
+                true,
+            )
+            .json(&UpdateChannelRequest {
+                name: name.to_string(),
+            });
         self.send_json(req).await
     }
 
@@ -534,6 +561,37 @@ impl SquadClient {
         self.send_json(req).await
     }
 
+    pub async fn edit_message(&self, message_id: &str, content: &str) -> Result<ChatMessage> {
+        let req = self
+            .request(Method::PATCH, &format!("/api/messages/{message_id}"), true)
+            .json(&EditMessageRequest {
+                content: content.to_string(),
+            });
+        self.send_json(req).await
+    }
+
+    pub async fn delete_message(&self, message_id: &str) -> Result<()> {
+        let req = self.request(Method::DELETE, &format!("/api/messages/{message_id}"), true);
+        self.send_empty(req).await
+    }
+
+    pub async fn toggle_message_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<Vec<ReactionSummary>> {
+        let req = self
+            .request(
+                Method::POST,
+                &format!("/api/messages/{message_id}/reactions"),
+                true,
+            )
+            .json(&ToggleReactionRequest {
+                emoji: emoji.to_string(),
+            });
+        self.send_json(req).await
+    }
+
     pub async fn upload_attachment(
         &self,
         channel_id: &str,
@@ -572,6 +630,29 @@ impl SquadClient {
         self.send_json(req).await
     }
 
+    pub async fn upload_attachment_bytes(
+        &self,
+        channel_id: &str,
+        filename: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<MessageAttachment> {
+        let part = Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str(content_type)
+            .context("set attachment mime type")?;
+        let form = Form::new().part("file", part);
+        let req = self
+            .request_with_timeout(
+                Method::POST,
+                &format!("/api/channels/{channel_id}/attachments"),
+                true,
+                UPLOAD_REQUEST_TIMEOUT,
+            )
+            .multipart(form);
+        self.send_json(req).await
+    }
+
     pub async fn list_dms(&self) -> Result<Vec<DmConversation>> {
         let req = self.request(Method::GET, "/api/dms", true);
         self.send_json(req).await
@@ -583,6 +664,51 @@ impl SquadClient {
         };
         let req = self.request(Method::POST, "/api/dms", true).json(&body);
         self.send_json(req).await
+    }
+
+    pub async fn create_group_dm(
+        &self,
+        name: Option<String>,
+        usernames: Vec<String>,
+    ) -> Result<DmConversation> {
+        let body = CreateGroupDmRequest { name, usernames };
+        let req = self.request(Method::POST, "/api/groups", true).json(&body);
+        self.send_json(req).await
+    }
+
+    pub async fn update_group_dm(&self, channel_id: &str, name: &str) -> Result<DmConversation> {
+        let req = self
+            .request(Method::PATCH, &format!("/api/groups/{channel_id}"), true)
+            .json(&UpdateGroupDmRequest {
+                name: name.to_string(),
+            });
+        self.send_json(req).await
+    }
+
+    pub async fn add_group_member(
+        &self,
+        channel_id: &str,
+        username: &str,
+    ) -> Result<DmConversation> {
+        let req = self
+            .request(
+                Method::POST,
+                &format!("/api/groups/{channel_id}/members"),
+                true,
+            )
+            .json(&AddGroupMemberRequest {
+                username: username.to_string(),
+            });
+        self.send_json(req).await
+    }
+
+    pub async fn leave_group_dm(&self, channel_id: &str) -> Result<()> {
+        let req = self.request(
+            Method::DELETE,
+            &format!("/api/groups/{channel_id}/leave"),
+            true,
+        );
+        self.send_empty(req).await
     }
 
     // ---- Friends, User Search & Direct Username Squad Invites ----

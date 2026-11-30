@@ -1114,12 +1114,12 @@ pub fn trim(
                 ".trim-original-{}.mp4",
                 &Uuid::new_v4().simple().to_string()[..8]
             ));
-            for attempt in 0..=30 {
+            for attempt in 0..=50 {
                 match fs::rename(&clip_path, &backup) {
                     Ok(()) => break,
                     Err(e) => {
-                        if attempt >= 30 {
-                            return Err(e).context("Couldn't replace original clip");
+                        if attempt >= 50 {
+                            return Err(e).context("Couldn't replace original clip (file still in use)");
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
@@ -1133,7 +1133,7 @@ pub fn trim(
                 tracing::warn!("trim: original kept as {} ({})", backup.display(), e);
             }
             let _ = library.clear_link(cfg, id);
-            let _ = library.invalidate_timeline(cfg, id);
+            let _ = library.refresh_clip_sync(cfg, ffmpeg_exe, id);
             return Ok(id.to_string());
         }
 
@@ -1159,6 +1159,7 @@ pub fn trim(
         } else if info.audio != 0 {
             let _ = library.set_audio(cfg, &new_name, info.audio);
         }
+        let _ = library.refresh_clip_sync(cfg, ffmpeg_exe, &new_name);
         Ok(new_name)
     })();
 

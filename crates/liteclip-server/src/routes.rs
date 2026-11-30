@@ -15,12 +15,14 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use liteclip_protocol::{
-    AddFriendRequest, Album, AuthResponse, Channel, ChatMessage, ClipComment, CreateAlbumRequest,
-    CreateChannelRequest, CreateCommentRequest, CreateDmRequest, CreateSquadRequest,
-    DmConversation, ErrorResponse, FriendEntry, HealthResponse, InviteUserToSquadRequest,
-    JoinSquadRequest, LoginRequest, MessageAttachment, PROTOCOL_VERSION, ReactionSummary,
-    RegisterRequest, SendMessageRequest, ServerEvent, Squad, SquadClip, SquadDetail,
-    ToggleReactionRequest, UpdateAlbumRequest, UpdateProfileRequest, UserPublic,
+    AddFriendRequest, AddGroupMemberRequest, Album, AuthResponse, Channel, ChatMessage,
+    ClipComment, CreateAlbumRequest, CreateChannelRequest, CreateCommentRequest, CreateDmRequest,
+    CreateGroupDmRequest, CreateSquadRequest, DmConversation, EditMessageRequest, ErrorResponse,
+    FriendEntry, HealthResponse, InviteUserToSquadRequest, JoinSquadRequest, LoginRequest,
+    MessageAttachment, PROTOCOL_VERSION, ReactionSummary, RegisterRequest, SendMessageRequest,
+    ServerEvent, Squad, SquadClip, SquadDetail, ToggleReactionRequest, UpdateAlbumRequest,
+    UpdateChannelRequest, UpdateGroupDmRequest, UpdateProfileRequest, UpdateSquadRequest,
+    UserPublic,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -155,7 +157,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Squads
         .route("/api/squads", get(list_squads).post(create_squad))
         .route("/api/squads/join", post(join_squad))
-        .route("/api/squads/{id}", get(get_squad_detail))
+        .route("/api/squads/{id}", get(get_squad_detail).patch(update_squad))
         .route("/api/squads/{id}/invite", post(regenerate_invite))
         .route("/api/squads/{id}/members", post(add_squad_member))
         .route("/api/squads/{id}/leave", delete(leave_squad))
@@ -163,7 +165,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/squads/{id}/channels", post(create_channel))
         .route(
             "/api/squads/{id}/channels/{channel_id}",
-            delete(delete_channel),
+            patch(rename_channel).delete(delete_channel),
         )
         // Albums
         .route(
@@ -193,9 +195,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/channels/{channel_id}/messages",
             get(list_messages).post(send_message),
         )
+        .route(
+            "/api/messages/{message_id}",
+            patch(edit_message).delete(delete_message),
+        )
+        .route(
+            "/api/messages/{message_id}/reactions",
+            post(toggle_message_reaction),
+        )
         .route("/api/attachments/{att_id}", get(get_attachment))
-        // Direct Messages & Friends
+        // Direct Messages, Group Chats & Friends
         .route("/api/dms", get(list_dms).post(create_dm))
+        .route("/api/groups", post(create_group_dm))
+        .route("/api/groups/{channel_id}", patch(update_group_dm))
+        .route("/api/groups/{channel_id}/members", post(add_group_member))
+        .route("/api/groups/{channel_id}/leave", delete(leave_group_dm))
         .route("/api/friends", get(list_friends))
         .route("/api/friends/request", post(send_friend_request))
         .route("/api/friends/{user_id}/accept", post(accept_friend_request))
@@ -448,7 +462,58 @@ async fn regenerate_invite(
             "Only squad owners or admins can regenerate invite codes".into(),
         ));
     }
-    Ok(Json(state.db.regenerate_invite_code(&squad_id)?))
+    let squad = state.db.regenerate_invite_code(&squad_id)?;
+    state.broadcast_to_squad(
+        &squad_id,
+        &ServerEvent::SquadUpdated {
+            squad: squad.clone(),
+        },
+        None,
+    );
+    Ok(Json(squad))
+}
+
+async fn update_squad(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(squad_id): AxumPath<String>,
+    Json(req): Json<UpdateSquadRequest>,
+) -> ApiResult<Json<Squad>> {
+    let role = state
+        .db
+        .get_squad_role(&squad_id, &user.id)?
+        .ok_or_else(|| ApiError::Forbidden("Not a member of this squad".into()))?;
+    if role != "owner" && role != "admin" {
+        return Err(ApiError::Forbidden(
+            "Only squad owners or admins can update squad settings".into(),
+        ));
+    }
+    let name = match req.name {
+        Some(ref s) => {
+            let t = s.trim();
+            if t.is_empty() || t.len() > 64 {
+                return Err(ApiError::BadRequest(
+                    "Squad name must be 1-64 characters".into(),
+                ));
+            }
+            Some(t)
+        }
+        None => None,
+    };
+    let icon_color = req
+        .icon_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let squad = state.db.update_squad(&squad_id, name, icon_color)?;
+    state.broadcast_to_squad(
+        &squad_id,
+        &ServerEvent::SquadUpdated {
+            squad: squad.clone(),
+        },
+        None,
+    );
+    Ok(Json(squad))
 }
 
 async fn leave_squad(
@@ -502,6 +567,25 @@ async fn create_channel(
     }
     let channel = state.db.create_squad_channel(&squad_id, name, req.kind)?;
     Ok(Json(channel))
+}
+
+async fn rename_channel(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath((squad_id, channel_id)): AxumPath<(String, String)>,
+    Json(req): Json<UpdateChannelRequest>,
+) -> ApiResult<Json<Channel>> {
+    if !state.db.is_squad_member(&squad_id, &user.id)? {
+        return Err(ApiError::Forbidden("Not a member of this squad".into()));
+    }
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "Channel name must be 1-64 characters".into(),
+        ));
+    }
+    let ch = state.db.rename_squad_channel(&squad_id, &channel_id, name)?;
+    Ok(Json(ch))
 }
 
 async fn delete_channel(
@@ -1121,6 +1205,7 @@ async fn send_message(
         content,
         req.clip_id.as_deref(),
         req.attachment_id.as_deref(),
+        req.reply_to_id.as_deref(),
     )?;
     state.broadcast_to_channel(
         &channel_id,
@@ -1130,6 +1215,79 @@ async fn send_message(
         None,
     );
     Ok(Json(message))
+}
+
+async fn edit_message(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(message_id): AxumPath<String>,
+    Json(req): Json<EditMessageRequest>,
+) -> ApiResult<Json<ChatMessage>> {
+    let content = req.content.trim();
+    if content.is_empty() || content.len() > 4000 {
+        return Err(ApiError::BadRequest(
+            "Message must be 1-4000 characters".into(),
+        ));
+    }
+    let message = state.db.edit_message(&message_id, &user.id, content)?;
+    state.broadcast_to_channel(
+        &message.channel_id,
+        &ServerEvent::MessageUpdated {
+            message: message.clone(),
+        },
+        None,
+    );
+    Ok(Json(message))
+}
+
+async fn delete_message(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(message_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let channel_id = state.db.delete_message(&message_id, &user.id)?;
+    state.broadcast_to_channel(
+        &channel_id,
+        &ServerEvent::MessageDeleted {
+            channel_id: channel_id.clone(),
+            message_id,
+        },
+        None,
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn toggle_message_reaction(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(message_id): AxumPath<String>,
+    Json(req): Json<ToggleReactionRequest>,
+) -> ApiResult<Json<Vec<ReactionSummary>>> {
+    let emoji = req.emoji.trim();
+    if emoji.is_empty() || emoji.len() > 32 {
+        return Err(ApiError::BadRequest("Invalid reaction emoji".into()));
+    }
+    let (channel_id, reactions) = state
+        .db
+        .toggle_message_reaction(&message_id, &user.id, emoji)?;
+    let broadcast_reactions: Vec<ReactionSummary> = reactions
+        .iter()
+        .map(|r| ReactionSummary {
+            emoji: r.emoji.clone(),
+            count: r.count,
+            reacted_by_me: false,
+        })
+        .collect();
+    state.broadcast_to_channel(
+        &channel_id,
+        &ServerEvent::MessageReactionsUpdated {
+            channel_id: channel_id.clone(),
+            message_id,
+            reactions: broadcast_reactions,
+        },
+        None,
+    );
+    Ok(Json(reactions))
 }
 
 async fn upload_attachment(
@@ -1222,7 +1380,14 @@ async fn get_attachment(
     Ok(resp)
 }
 
-// ---- Direct Messages ----
+// ---- Direct Messages & Group Chats ----
+
+fn populate_dm_online(state: &AppState, dm: &mut DmConversation) {
+    dm.peer.online = state.ws_hub.is_online(&dm.peer.id);
+    for m in &mut dm.members {
+        m.online = state.ws_hub.is_online(&m.id);
+    }
+}
 
 async fn list_dms(
     State(state): State<Arc<AppState>>,
@@ -1230,7 +1395,7 @@ async fn list_dms(
 ) -> ApiResult<Json<Vec<DmConversation>>> {
     let mut dms = state.db.list_dms(&user.id)?;
     for dm in &mut dms {
-        dm.peer.online = state.ws_hub.is_online(&dm.peer.id);
+        populate_dm_online(&state, dm);
     }
     Ok(Json(dms))
 }
@@ -1245,8 +1410,114 @@ async fn create_dm(
         return Err(ApiError::BadRequest("Username is required".into()));
     }
     let mut dm = state.db.get_or_create_dm(&user.id, username)?;
-    dm.peer.online = state.ws_hub.is_online(&dm.peer.id);
+    populate_dm_online(&state, &mut dm);
     Ok(Json(dm))
+}
+
+async fn create_group_dm(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<CreateGroupDmRequest>,
+) -> ApiResult<Json<DmConversation>> {
+    if let Some(ref name) = req.name
+        && name.trim().len() > 64
+    {
+        return Err(ApiError::BadRequest(
+            "Group name must be at most 64 characters".into(),
+        ));
+    }
+    let (mut conv, member_ids) =
+        state
+            .db
+            .create_group_dm(&user.id, req.name.as_deref(), &req.usernames)?;
+    populate_dm_online(&state, &mut conv);
+    state.ws_hub.send_to_users(
+        &member_ids,
+        &ServerEvent::GroupUpdated {
+            conversation: conv.clone(),
+        },
+        None,
+    );
+    Ok(Json(conv))
+}
+
+async fn update_group_dm(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(channel_id): AxumPath<String>,
+    Json(req): Json<UpdateGroupDmRequest>,
+) -> ApiResult<Json<DmConversation>> {
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "Group name must be 1-64 characters".into(),
+        ));
+    }
+    let (mut conv, member_ids) = state.db.update_group_dm(&channel_id, &user.id, name)?;
+    populate_dm_online(&state, &mut conv);
+    state.ws_hub.send_to_users(
+        &member_ids,
+        &ServerEvent::GroupUpdated {
+            conversation: conv.clone(),
+        },
+        None,
+    );
+    Ok(Json(conv))
+}
+
+async fn add_group_member(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(channel_id): AxumPath<String>,
+    Json(req): Json<AddGroupMemberRequest>,
+) -> ApiResult<Json<DmConversation>> {
+    let username = req.username.trim();
+    if username.is_empty() {
+        return Err(ApiError::BadRequest("Username is required".into()));
+    }
+    let (mut conv, member_ids) = state
+        .db
+        .add_group_dm_member(&channel_id, &user.id, username)?;
+    populate_dm_online(&state, &mut conv);
+    state.ws_hub.send_to_users(
+        &member_ids,
+        &ServerEvent::GroupUpdated {
+            conversation: conv.clone(),
+        },
+        None,
+    );
+    Ok(Json(conv))
+}
+
+async fn leave_group_dm(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    AxumPath(channel_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let remaining = state.db.leave_group_dm(&channel_id, &user.id)?;
+    if let Some(left) = state
+        .voice_hub
+        .leave_user_if_in_channels(&user.id, std::slice::from_ref(&channel_id))
+    {
+        state.broadcast_to_channel(
+            &channel_id,
+            &ServerEvent::VoiceUserLeft {
+                channel_id: left.channel_id,
+                user_id: left.user_id,
+                speaker_id: left.speaker_id,
+            },
+            None,
+        );
+    }
+    if let Some((mut conv, member_ids)) = remaining {
+        populate_dm_online(&state, &mut conv);
+        state.ws_hub.send_to_users(
+            &member_ids,
+            &ServerEvent::GroupUpdated { conversation: conv },
+            None,
+        );
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- Browser Watch Page ----
