@@ -344,6 +344,7 @@ fn handle_client_event(
                 conn_id,
                 channel_id: channel_id.clone(),
                 squad_id: channel.squad_id,
+                avatar_url: fresh_user.avatar_url(),
                 user_id: fresh_user.id,
                 username: fresh_user.username,
                 display_name: fresh_user.display_name,

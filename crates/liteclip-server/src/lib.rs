@@ -72,6 +72,7 @@ pub async fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
     tokio::fs::create_dir_all(cfg.data_dir.join("clips")).await?;
     tokio::fs::create_dir_all(cfg.data_dir.join("thumbs")).await?;
     tokio::fs::create_dir_all(cfg.data_dir.join("attachments")).await?;
+    tokio::fs::create_dir_all(cfg.data_dir.join("avatars")).await?;
 
     let db_path = cfg.data_dir.join("liteclip.db");
     let db = Database::open(&db_path)?;

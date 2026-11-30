@@ -31,6 +31,12 @@ const ICONS = {
   volLow: '<path d="M11 5 6.5 9H3.5v6h3L11 19z" fill="currentColor"/><path d="M15.5 9a4.5 4.5 0 0 1 0 6"/>',
   mute: '<path d="M11 5 6.5 9H3.5v6h3L11 19z" fill="currentColor"/><path d="m16 9.5 5 5M21 9.5l-5 5"/>',
   mic: '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/>',
+  micOff: '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 10.6 5M12 18v2.5M3.5 3.5 20.5 20.5"/>',
+  deafenOff: '<path d="M4 14v-2a8 8 0 0 1 13.7-5.6M20 12v2"/><rect x="3" y="13.5" width="3.8" height="6" rx="1.6"/><rect x="17.2" y="13.5" width="3.8" height="6" rx="1.6"/><path d="M3.5 3.5 20.5 20.5"/>',
+  wifi: '<path d="M4.5 11.5a11 11 0 0 1 15 0M7.8 14.8a6.2 6.2 0 0 1 8.4 0"/><circle cx="12" cy="18.2" r="1.4" fill="currentColor" stroke="none"/>',
+  bars: '<path d="M5 18v-3M9.7 18v-6M14.3 18V9M19 18V6"/>',
+  camera: '<path d="M4 8.5A2 2 0 0 1 6 6.5h2.2l1.3-2h5l1.3 2H18a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><circle cx="12" cy="13" r="3.2"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
   game: '<path d="M7.5 7h9a4.5 4.5 0 0 1 4.4 5.5l-.8 3.7a2.3 2.3 0 0 1-3.9 1.1L14.5 15h-5l-1.7 2.3a2.3 2.3 0 0 1-3.9-1.1l-.8-3.7A4.5 4.5 0 0 1 7.5 7z"/><path d="M8.5 9.8v3.4M6.8 11.5h3.4M15.5 10.5h.01M17 12.5h.01"/>',
   discord: '<path d="M4.5 13.5v-1.5a7.5 7.5 0 0 1 15 0v1.5"/><rect x="3.5" y="13" width="3.5" height="6" rx="1.5"/><rect x="17" y="13" width="3.5" height="6" rx="1.5"/>',
   user: '<circle cx="12" cy="8.5" r="3.5"/><path d="M5.5 19.5a6.5 6.5 0 0 1 13 0"/>',
@@ -2358,7 +2364,7 @@ function createMock() {
     return { state: 'connected', text: `Connected · ${squadPeers.length} friends online: ${squadPeers.join(', ')}`, peers: [...squadPeers] };
   };
   const state = {
-    version: '2.3.0', recording: { state: 'recording', text: recText() }, encoder: 'NVIDIA', storage: { usedBytes: 0, capBytes: 0 }, settings, medal: null,
+    version: '2.4.0', recording: { state: 'recording', text: recText() }, encoder: 'NVIDIA', storage: { usedBytes: 0, capBytes: 0 }, settings, medal: null,
     squad: buildSquadState(),
     display: { refreshHz: 270, matchFps: 135 },
   };

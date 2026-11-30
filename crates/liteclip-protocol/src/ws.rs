@@ -93,6 +93,9 @@ pub enum ServerEvent {
         user_id: String,
         online: bool,
     },
+    UserUpdated {
+        user: UserPublic,
+    },
     FriendUpdated {
         entry: FriendEntry,
     },

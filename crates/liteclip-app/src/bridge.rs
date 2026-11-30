@@ -521,6 +521,31 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
             }))?;
             *b.me.lock() = Some(user.clone());
             b.emit_state();
+            b.send_event("authChanged", json!({ "user": user }));
+            Ok(serde_json::to_value(user)?)
+        }
+
+        "uploadAvatar" => {
+            let data_b64 = req_str(a, "dataBase64")?;
+            let content_type = a
+                .get("contentType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image/png");
+            let bytes = decode_base64(data_b64)?;
+            let user = b
+                .rt
+                .block_on(b.client.upload_avatar(bytes, content_type))?;
+            *b.me.lock() = Some(user.clone());
+            b.emit_state();
+            b.send_event("authChanged", json!({ "user": user }));
+            Ok(serde_json::to_value(user)?)
+        }
+
+        "removeAvatar" => {
+            let user = b.rt.block_on(b.client.delete_avatar())?;
+            *b.me.lock() = Some(user.clone());
+            b.emit_state();
+            b.send_event("authChanged", json!({ "user": user }));
             Ok(serde_json::to_value(user)?)
         }
 

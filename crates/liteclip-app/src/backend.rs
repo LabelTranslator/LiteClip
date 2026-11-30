@@ -164,8 +164,26 @@ impl AppBackend {
             backend.spawn_restore_session();
         }
 
-        // Check GitHub for newer releases in the background.
+        // Check GitHub for newer releases now and every 15 minutes while running.
         backend.spawn_update_check(false);
+        {
+            let b_upd = Arc::clone(&backend);
+            backend.rt.spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
+                interval.tick().await; // skip immediate first tick (already checked above)
+                loop {
+                    interval.tick().await;
+                    let installing = b_upd
+                        .update_banner
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|u| u.installing);
+                    if !installing {
+                        b_upd.spawn_update_check(false);
+                    }
+                }
+            });
+        }
 
         // Clean stale Discord/share temp files (>3 days).
         std::thread::spawn(liteclip_core::share::clean_old);
@@ -364,6 +382,7 @@ impl AppBackend {
                 "username": p.username,
                 "displayName": p.display_name,
                 "avatarColor": p.avatar_color,
+                "avatarUrl": p.avatar_url,
                 "speakerId": p.speaker_id,
                 "muted": p.remote_muted,
                 "deafened": p.remote_deafened,
@@ -603,6 +622,14 @@ impl AppBackend {
                     && self.voice.status().peers.is_empty()
                 {
                     self.tones.stop_ring();
+                }
+            }
+            ServerEvent::UserUpdated { user } => {
+                let is_me = self.me.lock().as_ref().is_some_and(|m| m.id == user.id);
+                if is_me {
+                    *self.me.lock() = Some(user.clone());
+                    self.emit_state();
+                    self.send_event("authChanged", json!({ "user": user }));
                 }
             }
             ServerEvent::VoiceUserUpdated {

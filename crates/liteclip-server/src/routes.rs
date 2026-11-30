@@ -2,12 +2,12 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::multipart::Field;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path as AxumPath, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, RANGE,
+    CONTENT_TYPE, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -38,6 +38,7 @@ use crate::state::AppState;
 use crate::ws;
 
 const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
 
 // ---- Error Type ----
 
@@ -146,6 +147,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/channels/{channel_id}/attachments", post(upload_attachment))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES));
 
+    let avatar_upload_routes = Router::new()
+        .route("/api/auth/avatar", post(upload_avatar).delete(delete_avatar))
+        .layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES));
+
     Router::new()
         .route("/", get(download_landing_page))
         .route("/download", get(download_latest_redirect))
@@ -154,6 +159,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
         .route("/api/auth/me", get(get_me).patch(update_me))
+        .route("/api/avatars/{user_id}", get(get_avatar))
         // Squads
         .route("/api/squads", get(list_squads).post(create_squad))
         .route("/api/squads/join", post(join_squad))
@@ -219,6 +225,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/watch/{clip_id}", get(watch_clip_page))
         .route("/ws", get(ws::ws_handler))
         .merge(upload_routes)
+        .merge(avatar_upload_routes)
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -393,7 +400,125 @@ async fn update_me(
         .db
         .update_user_profile(&user.id, display_name, avatar_color)?;
     let online = state.ws_hub.is_online(&updated.id);
-    Ok(Json(updated.into_public(online)))
+    let pub_user = updated.into_public(online);
+    state.broadcast_user_updated(&pub_user);
+    Ok(Json(pub_user))
+}
+
+fn detect_image_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        Some(("png", "image/png"))
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some(("jpg", "image/jpeg"))
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(("webp", "image/webp"))
+    } else if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        Some(("gif", "image/gif"))
+    } else {
+        None
+    }
+}
+
+fn content_type_for_avatar_ext(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn upload_avatar(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    body: Bytes,
+) -> ApiResult<Json<UserPublic>> {
+    if body.is_empty() || body.len() > MAX_AVATAR_BYTES {
+        return Err(ApiError::BadRequest(
+            "Avatar image must be between 1 byte and 5 MB".into(),
+        ));
+    }
+    let Some((ext, _ct)) = detect_image_type(&body) else {
+        return Err(ApiError::BadRequest(
+            "Avatar must be a valid PNG, JPEG, WebP, or GIF image".into(),
+        ));
+    };
+
+    tokio::fs::create_dir_all(state.avatars_dir())
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+
+    let target = state.avatar_path(&user.id, ext);
+    let tmp = target.with_extension(format!("{ext}.tmp"));
+    tokio::fs::write(&tmp, &body)
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+    tokio::fs::rename(&tmp, &target)
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+
+    let (updated, prev_ext) = state.db.update_user_avatar(&user.id, Some(ext))?;
+    if let Some(old) = prev_ext
+        && old != ext
+    {
+        let _ = tokio::fs::remove_file(state.avatar_path(&user.id, &old)).await;
+    }
+
+    let online = state.ws_hub.is_online(&updated.id);
+    let pub_user = updated.into_public(online);
+    state.broadcast_user_updated(&pub_user);
+    Ok(Json(pub_user))
+}
+
+async fn delete_avatar(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Json<UserPublic>> {
+    let (updated, prev_ext) = state.db.update_user_avatar(&user.id, None)?;
+    if let Some(old) = prev_ext {
+        let _ = tokio::fs::remove_file(state.avatar_path(&user.id, &old)).await;
+    }
+    let online = state.ws_hub.is_online(&updated.id);
+    let pub_user = updated.into_public(online);
+    state.broadcast_user_updated(&pub_user);
+    Ok(Json(pub_user))
+}
+
+#[derive(Deserialize)]
+struct AvatarQuery {
+    v: Option<String>,
+}
+
+async fn get_avatar(
+    State(state): State<Arc<AppState>>,
+    AxumPath(user_id): AxumPath<String>,
+    Query(q): Query<AvatarQuery>,
+) -> ApiResult<Response> {
+    let Some(user) = state.db.get_user_by_id(&user_id)? else {
+        return Err(ApiError::NotFound("Avatar not found".into()));
+    };
+    let Some(ext) = user.avatar_ext.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(ApiError::NotFound("Avatar not found".into()));
+    };
+    let path = state.avatar_path(&user.id, ext);
+    let data = tokio::fs::read(&path)
+        .await
+        .map_err(|_| ApiError::NotFound("Avatar not found".into()))?;
+    let cache = if q.v.is_some() {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=60"
+    };
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, content_type_for_avatar_ext(ext))
+        .header(CONTENT_LENGTH, data.len())
+        .header(CACHE_CONTROL, cache)
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(data))
+        .map_err(|e| ApiError::Internal(e.into()))?;
+    Ok(resp)
 }
 
 // ---- Squads ----

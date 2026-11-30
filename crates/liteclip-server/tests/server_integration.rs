@@ -2021,3 +2021,127 @@ async fn group_dms_calling_rich_chat_and_server_settings() {
     let _ = carol_ws.close(None).await;
     h.server.shutdown().await;
 }
+
+#[tokio::test]
+async fn avatar_upload_fetch_ws_broadcast_and_delete() {
+    let h = TestHarness::start().await;
+    let alice = h.register("alice", "pass1234", Some("Alice")).await;
+    let bob = h.register("bob", "pass1234", Some("Bob")).await;
+    assert_eq!(alice.user.avatar_url, None);
+
+    // Connect Alice & Bob via DM so they are presence peers
+    let dm: DmConversation = h
+        .client
+        .post(format!("{}/api/dms", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&CreateDmRequest {
+            username: "bob".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (mut bob_ws, _) = connect_async(format!("{}?token={}", h.ws_url, bob.token))
+        .await
+        .unwrap();
+    let _ = recv_ws_event(&mut bob_ws).await;
+    let _ = recv_ws_event(&mut bob_ws).await;
+
+    // Invalid file bytes rejected with 400
+    let bad = h
+        .client
+        .post(format!("{}/api/auth/avatar", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .body(b"not-a-valid-image".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Minimal valid PNG header + bytes
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-payload".to_vec();
+    let updated: UserPublic = h
+        .client
+        .post(format!("{}/api/auth/avatar", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .header(reqwest::header::CONTENT_TYPE, "image/png")
+        .body(png_bytes.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let avatar_url = updated
+        .avatar_url
+        .as_deref()
+        .expect("avatar_url should be populated");
+    assert!(avatar_url.starts_with(&format!("/api/avatars/{}?v=", alice.user.id)));
+
+    // Public avatar fetch returns exact bytes and image/png
+    let fetched = h
+        .client
+        .get(format!("{}{}", h.base_url, avatar_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(
+        fetched.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(fetched.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
+
+    // Bob receives live WS UserUpdated event with Alice's new avatar_url
+    let updated_user = recv_ws_matching(&mut bob_ws, |e| match e {
+        ServerEvent::UserUpdated { user } if user.id == alice.user.id => Some(user),
+        _ => None,
+    })
+    .await;
+    assert_eq!(updated_user.avatar_url.as_deref(), Some(avatar_url));
+
+    // Message sent by Alice carries her author_avatar_url
+    let msg: ChatMessage = h
+        .client
+        .post(format!("{}/api/channels/{}/messages", h.base_url, dm.channel_id))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .json(&SendMessageRequest {
+            content: "New PFP!".into(),
+            clip_id: None,
+            attachment_id: None,
+            reply_to_id: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(msg.author_avatar_url.as_deref(), Some(avatar_url));
+
+    // Delete avatar -> avatar_url becomes None and GET returns 404
+    let cleared: UserPublic = h
+        .client
+        .delete(format!("{}/api/auth/avatar", h.base_url))
+        .header(AUTHORIZATION, TestHarness::bearer(&alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared.avatar_url, None);
+
+    let gone = h
+        .client
+        .get(format!("{}{}", h.base_url, avatar_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    let _ = bob_ws.close(None).await;
+    h.server.shutdown().await;
+}

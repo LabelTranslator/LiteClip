@@ -20,26 +20,37 @@
       <button class="nav-item" data-nav="settings"><svg data-i="sliders"></svg>Settings</button>
     </nav>
     <div class="side-foot">
-      <div class="voice-dock" id="voiceDock" hidden>
-        <div class="voice-dock-top">
-          <span class="voice-dock-dot"></span>
-          <div class="voice-dock-info">
-            <b id="voiceDockName">Voice</b>
-            <span id="voiceDockMeta">Connected</span>
+      <button class="update-pill" id="updatePill" hidden><svg data-i="download"></svg><span id="updatePillText">Update available</span></button>
+      <div class="dc-tray" id="dcTray">
+        <div class="voice-dock" id="voiceDock" hidden>
+          <div class="voice-dock-top">
+            <span class="voice-dock-sig" aria-hidden="true"><svg data-i="wifi"></svg></span>
+            <button class="voice-dock-info" id="voiceDockJump" type="button" title="Jump to active call">
+              <b>Voice Connected</b>
+              <span id="voiceDockMeta">Connected</span>
+            </button>
+            <div class="voice-dock-acts">
+              <button class="icon-btn sm" id="vdQuality" title="Connection quality &amp; audio boost" aria-label="Connection quality"><svg data-i="bars"></svg></button>
+              <button class="icon-btn sm danger" id="vdLeave" title="Disconnect voice" aria-label="Disconnect voice"><svg data-i="phoneOff"></svg></button>
+            </div>
+          </div>
+          <span id="voiceDockName" hidden>Voice</span>
+        </div>
+        <div class="dc-user-row">
+          <button class="acct-chip" id="accountChip" title="Profile, avatar &amp; status">
+            <span class="acct-av-wrap">
+              <span class="acct-av" id="acctAv">?</span>
+              <span class="acct-dot" id="acctDot" hidden></span>
+            </span>
+            <span class="acct-meta"><b id="acctName">Sign in</b><span id="acctSub">Squads, chat &amp; voice</span></span>
+          </button>
+          <div class="dc-user-ctls" id="dcUserCtls" hidden>
+            <button class="dc-u-btn" id="vdMute" title="Mute microphone (right-click for mic options)" aria-label="Mute microphone"><svg data-i="mic"></svg></button>
+            <button class="dc-u-btn" id="vdDeafen" title="Deafen audio (right-click for output options)" aria-label="Deafen audio"><svg data-i="headphones"></svg></button>
+            <button class="dc-u-btn" id="dcSettingsBtn" title="Settings" aria-label="Settings"><svg data-i="gear"></svg></button>
           </div>
         </div>
-        <div class="voice-dock-btns">
-          <button class="icon-btn sm" id="vdMute" title="Mute microphone" aria-label="Mute microphone"><svg data-i="mic"></svg></button>
-          <button class="icon-btn sm" id="vdDeafen" title="Deafen audio" aria-label="Deafen audio"><svg data-i="headphones"></svg></button>
-          <button class="icon-btn sm danger" id="vdLeave" title="Disconnect voice" aria-label="Disconnect voice"><svg data-i="phoneOff"></svg></button>
-        </div>
       </div>
-      <button class="update-pill" id="updatePill" hidden><svg data-i="download"></svg><span id="updatePillText">Update available</span></button>
-      <button class="acct-chip" id="accountChip" title="LiteClip Account">
-        <span class="acct-av" id="acctAv">?</span>
-        <span class="acct-meta"><b id="acctName">Sign in</b><span id="acctSub">Squads, chat &amp; voice</span></span>
-        <span class="acct-dot" id="acctDot" hidden></span>
-      </button>
       <button class="rec" id="recPill" data-state="starting"><span class="rec-dot"></span><span class="rec-text" id="recText">Starting…</span></button>
       <div>
         <div class="storage-row"><span>Storage</span><span id="storageText"></span></div>

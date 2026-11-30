@@ -218,6 +218,19 @@ impl SquadClient {
         self.send_json(req).await
     }
 
+    pub async fn upload_avatar(&self, bytes: Vec<u8>, content_type: &str) -> Result<UserPublic> {
+        let req = self
+            .request(Method::POST, "/api/auth/avatar", true)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes);
+        self.send_json(req).await
+    }
+
+    pub async fn delete_avatar(&self) -> Result<UserPublic> {
+        let req = self.request(Method::DELETE, "/api/auth/avatar", true);
+        self.send_json(req).await
+    }
+
     // ---- Squads & Channels ----
 
     pub async fn list_squads(&self) -> Result<Vec<Squad>> {

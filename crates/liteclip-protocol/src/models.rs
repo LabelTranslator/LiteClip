@@ -46,6 +46,8 @@ pub struct UserPublic {
     pub username: String,
     pub display_name: String,
     pub avatar_color: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     pub created_at: i64,
     #[serde(default)]
     pub online: bool,
@@ -175,6 +177,8 @@ pub struct SquadClip {
     pub uploader_id: String,
     pub uploader_name: String,
     pub uploader_color: String,
+    #[serde(default)]
+    pub uploader_avatar_url: Option<String>,
     pub title: String,
     pub description: String,
     pub game: Option<String>,
@@ -204,6 +208,8 @@ pub struct ClipComment {
     pub username: String,
     pub display_name: String,
     pub avatar_color: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     pub content: String,
     pub created_at: i64,
 }
@@ -231,6 +237,8 @@ pub struct ChatMessage {
     pub author_id: String,
     pub author_name: String,
     pub author_color: String,
+    #[serde(default)]
+    pub author_avatar_url: Option<String>,
     pub content: String,
     pub clip_id: Option<String>,
     pub clip: Option<SquadClip>,
@@ -335,6 +343,8 @@ pub struct VoiceParticipant {
     pub username: String,
     pub display_name: String,
     pub avatar_color: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     pub speaker_id: u32,
     pub muted: bool,
     pub deafened: bool,

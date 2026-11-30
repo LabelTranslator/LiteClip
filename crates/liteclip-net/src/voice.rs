@@ -75,6 +75,7 @@ pub struct PeerVoiceState {
     pub username: String,
     pub display_name: String,
     pub avatar_color: String,
+    pub avatar_url: Option<String>,
     pub speaker_id: u32,
     pub volume: f32,
     pub local_muted: bool,
@@ -187,6 +188,7 @@ impl PeersState {
             existing.username = p.username;
             existing.display_name = p.display_name;
             existing.avatar_color = p.avatar_color;
+            existing.avatar_url = p.avatar_url;
             existing.speaker_id = p.speaker_id;
             existing.remote_muted = p.muted;
             existing.remote_deafened = p.deafened;
@@ -203,6 +205,7 @@ impl PeersState {
                     username: p.username,
                     display_name: p.display_name,
                     avatar_color: p.avatar_color,
+                    avatar_url: p.avatar_url,
                     speaker_id: p.speaker_id,
                     volume,
                     local_muted,
@@ -1539,6 +1542,7 @@ mod tests {
             username: "alice".into(),
             display_name: "Alice".into(),
             avatar_color: "#ff5500".into(),
+            avatar_url: None,
             speaker_id: 77,
             muted: false,
             deafened: false,

@@ -55,15 +55,38 @@ pub struct UserRow {
     pub password_hash: String,
     pub avatar_color: String,
     pub created_at: i64,
+    pub avatar_ext: Option<String>,
+    pub avatar_updated_at: Option<i64>,
+}
+
+pub fn make_avatar_url(
+    user_id: &str,
+    avatar_ext: Option<&str>,
+    updated_at: Option<i64>,
+) -> Option<String> {
+    if avatar_ext.is_some_and(|e| !e.is_empty()) {
+        Some(format!(
+            "/api/avatars/{user_id}?v={}",
+            updated_at.unwrap_or(1)
+        ))
+    } else {
+        None
+    }
 }
 
 impl UserRow {
+    pub fn avatar_url(&self) -> Option<String> {
+        make_avatar_url(&self.id, self.avatar_ext.as_deref(), self.avatar_updated_at)
+    }
+
     pub fn into_public(self, online: bool) -> UserPublic {
+        let avatar_url = self.avatar_url();
         UserPublic {
             id: self.id,
             username: self.username,
             display_name: self.display_name,
             avatar_color: self.avatar_color,
+            avatar_url,
             created_at: self.created_at,
             online,
         }
@@ -344,6 +367,8 @@ impl Database {
         // Backward-compatible additive migrations for existing databases.
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN edited_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_to_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE users ADD COLUMN avatar_ext TEXT", []);
+        let _ = conn.execute("ALTER TABLE users ADD COLUMN avatar_updated_at INTEGER", []);
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -403,6 +428,8 @@ impl Database {
                 password_hash: password_hash.to_string(),
                 avatar_color: avatar_color.to_string(),
                 created_at,
+                avatar_ext: None,
+                avatar_updated_at: None,
             },
             token,
         ))
@@ -412,7 +439,8 @@ impl Database {
         let conn = self.conn.lock();
         let user = conn
             .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
                  FROM users WHERE username = ?1 COLLATE NOCASE",
                 params![username],
                 row_to_user,
@@ -425,7 +453,8 @@ impl Database {
         let conn = self.conn.lock();
         let user = conn
             .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
                  FROM users WHERE id = ?1",
                 params![user_id],
                 row_to_user,
@@ -448,7 +477,8 @@ impl Database {
         let conn = self.conn.lock();
         let user = conn
             .query_row(
-                "SELECT u.id, u.username, u.display_name, u.password_hash, u.avatar_color, u.created_at
+                "SELECT u.id, u.username, u.display_name, u.password_hash, u.avatar_color, u.created_at,
+                        u.avatar_ext, u.avatar_updated_at
                  FROM sessions s
                  JOIN users u ON u.id = s.user_id
                  WHERE s.token = ?1",
@@ -479,13 +509,46 @@ impl Database {
             )?;
         }
         conn.query_row(
-            "SELECT id, username, display_name, password_hash, avatar_color, created_at
+            "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                    avatar_ext, avatar_updated_at
              FROM users WHERE id = ?1",
             params![user_id],
             row_to_user,
         )
         .optional()?
         .ok_or(DbError::NotFound("User not found"))
+    }
+
+    pub fn update_user_avatar(
+        &self,
+        user_id: &str,
+        ext: Option<&str>,
+    ) -> DbResult<(UserRow, Option<String>)> {
+        let conn = self.conn.lock();
+        let prev_ext: Option<String> = conn
+            .query_row(
+                "SELECT avatar_ext FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let updated_at = ext.map(|_| now_ms());
+        conn.execute(
+            "UPDATE users SET avatar_ext = ?1, avatar_updated_at = ?2 WHERE id = ?3",
+            params![ext, updated_at, user_id],
+        )?;
+        let user = conn
+            .query_row(
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
+                 FROM users WHERE id = ?1",
+                params![user_id],
+                row_to_user,
+            )
+            .optional()?
+            .ok_or(DbError::NotFound("User not found"))?;
+        Ok((user, prev_ext))
     }
 
     // ---- Squads ----
@@ -601,6 +664,7 @@ impl Database {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT u.id, u.username, u.display_name, u.avatar_color, u.created_at,
+                    u.avatar_ext, u.avatar_updated_at,
                     sm.role, sm.joined_at
              FROM squad_members sm
              JOIN users u ON u.id = sm.user_id
@@ -609,17 +673,22 @@ impl Database {
         )?;
         let rows = stmt
             .query_map(params![squad_id], |r| {
+                let id: String = r.get(0)?;
+                let avatar_ext: Option<String> = r.get(5)?;
+                let avatar_updated_at: Option<i64> = r.get(6)?;
+                let avatar_url = make_avatar_url(&id, avatar_ext.as_deref(), avatar_updated_at);
                 Ok(SquadMember {
                     user: UserPublic {
-                        id: r.get(0)?,
+                        id,
                         username: r.get(1)?,
                         display_name: r.get(2)?,
                         avatar_color: r.get(3)?,
+                        avatar_url,
                         created_at: r.get(4)?,
                         online: false,
                     },
-                    role: r.get(5)?,
-                    joined_at: r.get(6)?,
+                    role: r.get(7)?,
+                    joined_at: r.get(8)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1289,6 +1358,7 @@ impl Database {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT cc.id, cc.clip_id, cc.user_id, u.username, u.display_name, u.avatar_color,
+                    u.avatar_ext, u.avatar_updated_at,
                     cc.content, cc.created_at
              FROM clip_comments cc
              JOIN users u ON u.id = cc.user_id
@@ -1297,15 +1367,20 @@ impl Database {
         )?;
         let rows = stmt
             .query_map(params![clip_id], |r| {
+                let user_id: String = r.get(2)?;
+                let avatar_ext: Option<String> = r.get(6)?;
+                let avatar_updated_at: Option<i64> = r.get(7)?;
+                let avatar_url = make_avatar_url(&user_id, avatar_ext.as_deref(), avatar_updated_at);
                 Ok(ClipComment {
                     id: r.get(0)?,
                     clip_id: r.get(1)?,
-                    user_id: r.get(2)?,
+                    user_id,
                     username: r.get(3)?,
                     display_name: r.get(4)?,
                     avatar_color: r.get(5)?,
-                    content: r.get(6)?,
-                    created_at: r.get(7)?,
+                    avatar_url,
+                    content: r.get(8)?,
+                    created_at: r.get(9)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1328,21 +1403,27 @@ impl Database {
         )?;
         let comment = conn.query_row(
             "SELECT cc.id, cc.clip_id, cc.user_id, u.username, u.display_name, u.avatar_color,
+                    u.avatar_ext, u.avatar_updated_at,
                     cc.content, cc.created_at
              FROM clip_comments cc
              JOIN users u ON u.id = cc.user_id
              WHERE cc.id = ?1",
             params![id],
             |r| {
+                let uid: String = r.get(2)?;
+                let avatar_ext: Option<String> = r.get(6)?;
+                let avatar_updated_at: Option<i64> = r.get(7)?;
+                let avatar_url = make_avatar_url(&uid, avatar_ext.as_deref(), avatar_updated_at);
                 Ok(ClipComment {
                     id: r.get(0)?,
                     clip_id: r.get(1)?,
-                    user_id: r.get(2)?,
+                    user_id: uid,
                     username: r.get(3)?,
                     display_name: r.get(4)?,
                     avatar_color: r.get(5)?,
-                    content: r.get(6)?,
-                    created_at: r.get(7)?,
+                    avatar_url,
+                    content: r.get(8)?,
+                    created_at: r.get(9)?,
                 })
             },
         )?;
@@ -1675,7 +1756,8 @@ impl Database {
 
         let peer = tx
             .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
                  FROM users WHERE username = ?1 COLLATE NOCASE",
                 params![target_username],
                 row_to_user,
@@ -1764,7 +1846,8 @@ impl Database {
             }
             let u = tx
                 .query_row(
-                    "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                    "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                            avatar_ext, avatar_updated_at
                      FROM users WHERE username = ?1 COLLATE NOCASE",
                     params![uname],
                     row_to_user,
@@ -1894,7 +1977,8 @@ impl Database {
         }
         let target = tx
             .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
                  FROM users WHERE username = ?1 COLLATE NOCASE",
                 params![target_username.trim().trim_start_matches('@')],
                 row_to_user,
@@ -1972,7 +2056,8 @@ impl Database {
         let prefix = format!("{escaped}%");
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, username, display_name, password_hash, avatar_color, created_at
+            "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                    avatar_ext, avatar_updated_at
              FROM users
              WHERE id != ?1
                AND (username LIKE ?2 ESCAPE '\\' COLLATE NOCASE
@@ -1994,6 +2079,7 @@ impl Database {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT u.id, u.username, u.display_name, u.password_hash, u.avatar_color, u.created_at,
+                    u.avatar_ext, u.avatar_updated_at,
                     f.status, f.requested_by, f.created_at
              FROM friendships f
              JOIN users u ON u.id = CASE WHEN f.user_a = ?1 THEN f.user_b ELSE f.user_a END
@@ -2007,9 +2093,9 @@ impl Database {
         let rows = stmt
             .query_map(params![user_id], |r| {
                 let user = row_to_user(r)?.into_public(false);
-                let status_str: String = r.get(6)?;
-                let requested_by: String = r.get(7)?;
-                let since: i64 = r.get(8)?;
+                let status_str: String = r.get(8)?;
+                let requested_by: String = r.get(9)?;
+                let since: i64 = r.get(10)?;
                 let status = if status_str == "accepted" {
                     FriendStatus::Accepted
                 } else if requested_by == user_id {
@@ -2039,7 +2125,8 @@ impl Database {
 
         let requester = tx
             .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
                  FROM users WHERE id = ?1",
                 params![requester_id],
                 row_to_user,
@@ -2049,7 +2136,8 @@ impl Database {
 
         let target = tx
             .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
                  FROM users WHERE username = ?1 COLLATE NOCASE",
                 params![target_username.trim()],
                 row_to_user,
@@ -2148,7 +2236,8 @@ impl Database {
 
         let accepter = tx
             .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
                  FROM users WHERE id = ?1",
                 params![accepter_id],
                 row_to_user,
@@ -2157,7 +2246,8 @@ impl Database {
             .ok_or(DbError::NotFound("User not found"))?;
         let peer = tx
             .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
                  FROM users WHERE id = ?1",
                 params![peer_user_id],
                 row_to_user,
@@ -2211,7 +2301,8 @@ impl Database {
 
         let target = tx
             .query_row(
-                "SELECT id, username, display_name, password_hash, avatar_color, created_at
+                "SELECT id, username, display_name, password_hash, avatar_color, created_at,
+                        avatar_ext, avatar_updated_at
                  FROM users WHERE username = ?1 COLLATE NOCASE",
                 params![target_username.trim()],
                 row_to_user,
@@ -2245,6 +2336,8 @@ fn row_to_user(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
         password_hash: r.get(3)?,
         avatar_color: r.get(4)?,
         created_at: r.get(5)?,
+        avatar_ext: r.get(6)?,
+        avatar_updated_at: r.get(7)?,
     })
 }
 
@@ -2384,6 +2477,7 @@ fn get_clip_with_conn(
     let base = conn
         .query_row(
             "SELECT c.id, c.squad_id, c.uploader_id, u.display_name, u.avatar_color,
+                    u.avatar_ext, u.avatar_updated_at,
                     c.title, c.description, c.game, c.duration, c.width, c.height,
                     c.size_bytes, c.has_thumb, c.created_at,
                     (SELECT COUNT(*) FROM clip_comments cc WHERE cc.clip_id = c.id)
@@ -2393,7 +2487,12 @@ fn get_clip_with_conn(
             params![clip_id],
             |r| {
                 let id: String = r.get(0)?;
-                let has_thumb = r.get::<_, i64>(12)? != 0;
+                let uploader_id: String = r.get(2)?;
+                let avatar_ext: Option<String> = r.get(5)?;
+                let avatar_updated_at: Option<i64> = r.get(6)?;
+                let uploader_avatar_url =
+                    make_avatar_url(&uploader_id, avatar_ext.as_deref(), avatar_updated_at);
+                let has_thumb = r.get::<_, i64>(14)? != 0;
                 Ok(SquadClip {
                     stream_url: format!("/api/clips/{id}/stream"),
                     thumb_url: if has_thumb {
@@ -2403,21 +2502,22 @@ fn get_clip_with_conn(
                     },
                     id,
                     squad_id: r.get(1)?,
-                    uploader_id: r.get(2)?,
+                    uploader_id,
                     uploader_name: r.get(3)?,
                     uploader_color: r.get(4)?,
-                    title: r.get(5)?,
-                    description: r.get(6)?,
-                    game: r.get(7)?,
-                    duration: r.get(8)?,
-                    width: r.get(9)?,
-                    height: r.get(10)?,
-                    size_bytes: r.get(11)?,
+                    uploader_avatar_url,
+                    title: r.get(7)?,
+                    description: r.get(8)?,
+                    game: r.get(9)?,
+                    duration: r.get(10)?,
+                    width: r.get(11)?,
+                    height: r.get(12)?,
+                    size_bytes: r.get(13)?,
                     has_thumb,
                     album_ids: Vec::new(),
                     reactions: Vec::new(),
-                    comment_count: r.get(14)?,
-                    created_at: r.get(13)?,
+                    comment_count: r.get(16)?,
+                    created_at: r.get(15)?,
                 })
             },
         )
@@ -2443,7 +2543,8 @@ fn get_clip_with_conn(
 
 fn get_dm_members_with_conn(conn: &Connection, channel_id: &str) -> DbResult<Vec<UserPublic>> {
     let mut stmt = conn.prepare(
-        "SELECT u.id, u.username, u.display_name, u.password_hash, u.avatar_color, u.created_at
+        "SELECT u.id, u.username, u.display_name, u.password_hash, u.avatar_color, u.created_at,
+                u.avatar_ext, u.avatar_updated_at
          FROM dm_participants dp
          JOIN users u ON u.id = dp.user_id
          WHERE dp.channel_id = ?1
@@ -2572,6 +2673,7 @@ fn get_message_with_conn(
         author_id,
         author_name,
         author_color,
+        author_avatar_url,
         content,
         clip_id,
         attachment_id,
@@ -2584,6 +2686,7 @@ fn get_message_with_conn(
         String,
         String,
         String,
+        Option<String>,
         String,
         Option<String>,
         Option<String>,
@@ -2593,24 +2696,31 @@ fn get_message_with_conn(
     ) = conn
         .query_row(
             "SELECT m.id, m.channel_id, m.author_id, u.display_name, u.avatar_color,
+                    u.avatar_ext, u.avatar_updated_at,
                     m.content, m.clip_id, m.attachment_id, m.created_at, m.edited_at, m.reply_to_id
              FROM messages m
              JOIN users u ON u.id = m.author_id
              WHERE m.id = ?1",
             params![msg_id],
             |r| {
+                let author_id: String = r.get(2)?;
+                let avatar_ext: Option<String> = r.get(5)?;
+                let avatar_updated_at: Option<i64> = r.get(6)?;
+                let author_avatar_url =
+                    make_avatar_url(&author_id, avatar_ext.as_deref(), avatar_updated_at);
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
-                    r.get(2)?,
+                    author_id,
                     r.get(3)?,
                     r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
+                    author_avatar_url,
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
                 ))
             },
         )
@@ -2682,6 +2792,7 @@ fn get_message_with_conn(
         author_id,
         author_name,
         author_color,
+        author_avatar_url,
         content,
         clip_id,
         clip,

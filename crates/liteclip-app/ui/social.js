@@ -79,6 +79,31 @@
   };
   const avatarColor = c => (/^#[0-9a-f]{6}$/i.test(c || '') ? c : '#e5484d');
   const serverBase = () => (S.state?.settings?.serverUrl || 'https://liteclip.labeltranslator.com').replace(/\/+$/, '');
+  const resolveAvatarUrl = url => {
+    const raw = String(url || '').trim();
+    if (!raw) return '';
+    if (/^(https?:|data:|blob:)/i.test(raw)) return raw;
+    return `${serverBase()}${raw.startsWith('/') ? '' : '/'}${raw}`;
+  };
+  const avatarInner = (name, url) => {
+    const src = resolveAvatarUrl(url);
+    return src ? `<img class="av-img" src="${esc(src)}" alt="" draggable="false">` : esc(initial(name));
+  };
+  const setAvatarEl = (el, name, color, url) => {
+    if (!el) return;
+    const src = resolveAvatarUrl(url);
+    el.style.background = src ? '#14151a' : avatarColor(color);
+    if (src) {
+      let img = el.querySelector('img.av-img');
+      if (!img) {
+        el.innerHTML = `<img class="av-img" src="${esc(src)}" alt="" draggable="false">`;
+      } else if (img.getAttribute('src') !== src) {
+        img.setAttribute('src', src);
+      }
+    } else {
+      el.textContent = initial(name);
+    }
+  };
   const dmTitle = dm => {
     if (!dm) return 'Direct Message';
     if (dm.is_group) return dm.name || (dm.members || []).filter(m => m.id !== SO.user?.id).map(m => m.display_name || m.username).join(', ') || 'Group Chat';
@@ -92,25 +117,26 @@
   const statusLabel = s => ({ online: 'Online', idle: 'Idle', dnd: 'Do Not Disturb' }[s] || 'Online');
 
   /* ============================================================
-     Sidebar Dock: Account Chip, Voice Connected Bar, Update Pill
+     Sidebar Dock: Unified Discord Voice Connected + User Profile Tray
      ============================================================ */
   function renderSidebarSocial() {
     const st = S.state;
     const u = SO.user;
 
     if (u) {
-      E.acctAv.textContent = initial(u.display_name || u.username);
-      E.acctAv.style.background = avatarColor(u.avatar_color);
+      setAvatarEl(E.acctAv, u.display_name || u.username, u.avatar_color, u.avatar_url);
       E.acctName.textContent = u.display_name || u.username;
-      E.acctSub.textContent = `@${u.username} · ${st?.wsConnected ? statusLabel(SO.status) : 'Connecting…'}`;
+      E.acctSub.textContent = st?.wsConnected ? statusLabel(SO.status) : 'Connecting…';
       E.acctDot.hidden = !st?.wsConnected;
       E.acctDot.className = `acct-dot ${SO.status === 'idle' ? 'idle' : SO.status === 'dnd' ? 'dnd' : ''}`;
+      if (E.dcUserCtls) E.dcUserCtls.hidden = false;
     } else {
       E.acctAv.textContent = '?';
       E.acctAv.style.background = 'var(--surface-3)';
       E.acctName.textContent = 'Sign in';
       E.acctSub.textContent = 'Squads, chat & voice';
       E.acctDot.hidden = true;
+      if (E.dcUserCtls) E.dcUserCtls.hidden = true;
     }
 
     const incomingFr = SO.friends.filter(f => f.status === 'pending_incoming').length;
@@ -130,12 +156,72 @@
     const v = SO.voice;
     E.voiceDock.hidden = !v?.connected;
     if (v?.connected) {
-      E.voiceDockName.textContent = v.channelLabel || 'Voice Call';
-      E.voiceDockMeta.textContent = v.pingMs > 0 ? `Connected · ${v.pingMs} ms` : 'Voice Connected';
-      E.vdMute.classList.toggle('active', !!v.muted);
-      E.vdMute.innerHTML = icon(v.muted ? 'mute' : 'mic');
-      E.vdDeafen.classList.toggle('active', !!v.deafened);
-      E.vdDeafen.innerHTML = icon('headphones');
+      const chName = (v.channelLabel || 'Voice Call').replace(/^DM\s*·\s*/, '');
+      E.voiceDockName.textContent = chName;
+      E.voiceDockMeta.textContent = v.pingMs > 0 ? `${v.pingMs} ms · ${chName}` : chName;
+    }
+    if (E.vdMute) {
+      E.vdMute.classList.toggle('active', !!v?.muted);
+      E.vdMute.innerHTML = icon(v?.muted ? 'micOff' : 'mic');
+    }
+    if (E.vdDeafen) {
+      E.vdDeafen.classList.toggle('active', !!v?.deafened);
+      E.vdDeafen.innerHTML = icon(v?.deafened ? 'deafenOff' : 'headphones');
+    }
+  }
+
+  async function openMicQuickMenu(anchor) {
+    await loadAudioDevices();
+    const s = S.state?.settings || {};
+    const agc = s.voiceAutoGain !== false;
+    const ns = s.voiceNoiseSuppression !== false;
+    const curIn = s.voiceInputDevice || '';
+    openMenu([
+      { label: 'Auto Gain Control (Discord loudness)', checked: agc, run: () => call('setVoiceQuick', { autoGain: !agc }).catch(err => toast(err.message, 'error')) },
+      { label: 'AI Noise Suppression (RNNoise)', checked: ns, run: () => call('setVoiceQuick', { noiseSuppression: !ns }).catch(err => toast(err.message, 'error')) },
+      '-',
+      { label: 'System default microphone', checked: !curIn, run: () => call('setVoiceQuick', { inputDevice: '' }).catch(err => toast(err.message, 'error')) },
+      ...SO.audioDevices.inputs.map(name => ({
+        label: name, checked: curIn === name, run: () => call('setVoiceQuick', { inputDevice: name }).catch(err => toast(err.message, 'error')),
+      })),
+      '-',
+      { label: 'Voice & Audio Settings…', icon: 'sliders', run: () => navigateTo('settings') },
+    ], { anchor });
+  }
+
+  async function openOutputQuickMenu(anchor) {
+    await loadAudioDevices();
+    const s = S.state?.settings || {};
+    const curOut = s.voiceOutputDevice || '';
+    openMenu([
+      { label: 'System default output', checked: !curOut, run: () => call('setVoiceQuick', { outputDevice: '' }).catch(err => toast(err.message, 'error')) },
+      ...SO.audioDevices.outputs.map(name => ({
+        label: name, checked: curOut === name, run: () => call('setVoiceQuick', { outputDevice: name }).catch(err => toast(err.message, 'error')),
+      })),
+      '-',
+      { label: 'Voice & Audio Settings…', icon: 'sliders', run: () => navigateTo('settings') },
+    ], { anchor });
+  }
+
+  function jumpToActiveVoice() {
+    if (!SO.voice?.connected || !SO.voice.channelId) return;
+    const chId = SO.voice.channelId;
+    const dm = SO.dms.find(d => d.channel_id === chId);
+    if (dm) {
+      SO.space = 'home';
+      SO.homeSection = 'dm';
+      SO.activeDm = dm;
+      SO.activeChannelId = dm.channel_id;
+      show('squads');
+      renderSquadsView();
+      loadChannelMessages(dm.channel_id);
+      return;
+    }
+    if (SO.voice.squadId) {
+      SO.space = 'squad';
+      SO.activeSquadId = SO.voice.squadId;
+      show('squads');
+      loadSquadDetail(SO.voice.squadId);
     }
   }
 
@@ -144,11 +230,13 @@
     openMenu([
       { label: `${SO.user.display_name} (@${SO.user.username})`, icon: 'user', disabled: true, run: () => {} },
       '-',
+      { label: 'Change Profile Picture…', icon: 'camera', run: () => openProfileModal(true) },
+      { label: 'Edit Profile…', icon: 'pencil', run: () => openProfileModal(false) },
+      '-',
       { label: 'Online', checked: SO.status === 'online', run: () => setStatus('online') },
       { label: 'Idle', checked: SO.status === 'idle', run: () => setStatus('idle') },
       { label: 'Do Not Disturb (mutes call ring)', checked: SO.status === 'dnd', run: () => setStatus('dnd') },
       '-',
-      { label: 'Edit Profile…', icon: 'pencil', run: openProfileModal },
       { label: 'Friends & Direct Messages', icon: 'home', run: () => { SO.space = 'home'; SO.homeSection = 'friends'; navigateTo('squads'); renderSquadsView(); } },
       { label: 'Voice & Account Settings', icon: 'sliders', run: () => navigateTo('settings') },
       '-',
@@ -166,15 +254,20 @@
   E.updatePill.addEventListener('click', () => {
     call('installUpdate').catch(e => toast(e.message, 'error'));
   });
+  E.voiceDockJump?.addEventListener('click', jumpToActiveVoice);
+  E.vdQuality?.addEventListener('click', e => openMicQuickMenu(e.currentTarget));
   E.vdMute.addEventListener('click', () => {
     call('setVoiceMute', { muted: !SO.voice.muted }).then(applyVoiceState).catch(e => toast(e.message, 'error'));
   });
+  E.vdMute.addEventListener('contextmenu', e => { e.preventDefault(); openMicQuickMenu(e.currentTarget); });
   E.vdDeafen.addEventListener('click', () => {
     call('setVoiceDeafen', { deafened: !SO.voice.deafened }).then(applyVoiceState).catch(e => toast(e.message, 'error'));
   });
+  E.vdDeafen.addEventListener('contextmenu', e => { e.preventDefault(); openOutputQuickMenu(e.currentTarget); });
   E.vdLeave.addEventListener('click', () => {
     call('leaveVoice').then(applyVoiceState).catch(e => toast(e.message, 'error'));
   });
+  E.dcSettingsBtn?.addEventListener('click', () => navigateTo('settings'));
 
   async function signOut() {
     try {
@@ -257,7 +350,7 @@
     const title = c.is_group ? (c.channel_name || 'Group Call') : (caller.display_name || caller.username || 'Incoming Call');
     const sub = c.is_group ? `${caller.display_name || caller.username} started a group call` : 'Incoming Call…';
     box.innerHTML = `
-      <span class="call-ring-av" style="background:${avatarColor(caller.avatar_color)}">${esc(initial(title))}</span>
+      <span class="call-ring-av" style="background:${avatarColor(caller.avatar_color)}">${avatarInner(title, caller.avatar_url)}</span>
       <div class="call-ring-title">${esc(title)}</div>
       <div class="call-ring-sub">${esc(sub)}</div>
       <div class="call-ring-btns">
@@ -550,6 +643,7 @@
           username: SO.user.username,
           display_name: SO.user.display_name,
           avatar_color: SO.user.avatar_color,
+          avatar_url: SO.user.avatar_url || null,
           speaker_id: 0,
           muted: !!SO.voice.muted,
           deafened: !!SO.voice.deafened,
@@ -559,11 +653,15 @@
       const peerMap = new Map((SO.voice.peers || []).map(p => [p.userId, p]));
       for (const p of list) {
         if (SO.user && p.user_id === SO.user.id) {
+          p.display_name = SO.user.display_name || p.display_name;
+          p.avatar_color = SO.user.avatar_color || p.avatar_color;
+          p.avatar_url = SO.user.avatar_url ?? p.avatar_url;
           p.speaking = !!SO.voice.speaking;
           p.muted = !!SO.voice.muted;
           p.deafened = !!SO.voice.deafened;
         } else if (peerMap.has(p.user_id)) {
           const lp = peerMap.get(p.user_id);
+          if (lp.avatarUrl !== undefined) p.avatar_url = lp.avatarUrl;
           p.speaking = !!lp.speaking;
           p.muted = !!lp.muted;
           p.deafened = !!lp.deafened;
@@ -680,7 +778,7 @@
         return `<button class="sq-item dm-row${active ? ' active' : ''}" data-pick-dm="${esc(dm.channel_id)}">
           <span class="dm-av-wrap${dm.is_group ? ' grp' : ''}">
             <span class="acct-av" style="${dm.is_group ? '' : `background:${avatarColor(dm.peer?.avatar_color)}`}">
-              ${dm.is_group ? icon('users') : esc(initial(title))}
+              ${dm.is_group ? icon('users') : avatarInner(title, dm.peer?.avatar_url)}
             </span>
             ${!dm.is_group ? `<span class="dm-av-dot${dm.peer?.online ? ' on' : ''}"></span>` : ''}
           </span>
@@ -770,9 +868,9 @@
         </button>
         ${parts.length ? `<div class="vc-members">${parts.map(p => `
           <button class="vc-member${p.speaking ? ' speaking' : ''}" data-vc-peer="${esc(p.user_id)}" data-vc-ch="${esc(c.id)}" title="${p.user_id === SO.user?.id ? 'You' : 'Click to adjust volume or mute'}">
-            <span class="vc-av" style="background:${avatarColor(p.avatar_color)}">${esc(initial(p.display_name || p.username))}</span>
+            <span class="vc-av" style="background:${avatarColor(p.avatar_color)}">${avatarInner(p.display_name || p.username, p.avatar_url)}</span>
             <span class="vc-member-name">${esc(p.display_name || p.username)}</span>
-            ${p.deafened ? icon('headphones') : p.muted ? icon('mute') : ''}
+            ${p.deafened ? icon('deafenOff') : p.muted ? icon('micOff') : ''}
           </button>
         `).join('')}</div>` : ''}
       `;
@@ -981,6 +1079,7 @@
   function renderSquadStage(scrollBottom = false) {
     const stage = E.sqStage;
     if (!stage) return;
+    stage.classList.remove('in-call');
     if (SO.space === 'home') {
       if (SO.homeSection === 'dm' && SO.activeDm) {
         renderChatStage(stage, scrollBottom, true);
@@ -1020,7 +1119,7 @@
         ${SO.searchUsers.length ? `<section class="set-group"><h2>Matching accounts</h2><div class="set-card">
           ${SO.searchUsers.map(u => `
             <div class="friend-row">
-              <span class="acct-av" style="background:${avatarColor(u.avatar_color)}">${esc(initial(u.display_name || u.username))}</span>
+              <span class="acct-av" style="background:${avatarColor(u.avatar_color)}">${avatarInner(u.display_name || u.username, u.avatar_url)}</span>
               <div class="friend-info"><b>${esc(u.display_name || u.username)}</b><span>@${esc(u.username)}</span></div>
               <div class="friend-actions"><button class="btn btn-primary" data-fr-add="${esc(u.username)}">${icon('userPlus')}Add friend</button></div>
             </div>
@@ -1032,7 +1131,7 @@
         bodyHtml += `<section class="set-group"><h2>Incoming requests — ${incoming.length}</h2><div class="set-card">
           ${incoming.map(f => `
             <div class="friend-row">
-              <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${esc(initial(f.user.display_name || f.user.username))}</span>
+              <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${avatarInner(f.user.display_name || f.user.username, f.user.avatar_url)}</span>
               <div class="friend-info"><b>${esc(f.user.display_name || f.user.username)}</b><span>@${esc(f.user.username)} · Incoming friend request</span></div>
               <div class="friend-actions">
                 <button class="btn btn-success" data-fr-accept="${esc(f.user.id)}">${icon('check')}Accept</button>
@@ -1046,7 +1145,7 @@
         bodyHtml += `<section class="set-group"><h2>Sent requests — ${outgoing.length}</h2><div class="set-card">
           ${outgoing.map(f => `
             <div class="friend-row">
-              <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${esc(initial(f.user.display_name || f.user.username))}</span>
+              <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${avatarInner(f.user.display_name || f.user.username, f.user.avatar_url)}</span>
               <div class="friend-info"><b>${esc(f.user.display_name || f.user.username)}</b><span>@${esc(f.user.username)} · Pending</span></div>
               <div class="friend-actions"><button class="btn btn-ghost" data-fr-remove="${esc(f.user.id)}">Cancel</button></div>
             </div>
@@ -1063,7 +1162,7 @@
           ${list.map(f => `
             <div class="friend-row">
               <span class="dm-av-wrap">
-                <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${esc(initial(f.user.display_name || f.user.username))}</span>
+                <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${avatarInner(f.user.display_name || f.user.username, f.user.avatar_url)}</span>
                 <span class="dm-av-dot${f.user.online ? ' on' : ''}"></span>
               </span>
               <div class="friend-info">
@@ -1319,51 +1418,60 @@
     const msgs = SO.messages.get(chId) || [];
     const callParts = isDm ? voiceParticipantsFor(chId) : [];
     const inThisCall = isDm && SO.voice.connected && SO.voice.channelId === chId;
+    const callActive = isDm && callParts.length > 0;
+    stage.classList.toggle('in-call', callActive);
 
-    // Discord-style Full Black Centered Call Stage right under topbar (with LiteClip touch!)
+    // 1:1 Discord Black Call Tray right under merged topbar (with LiteClip quick clip & audio boost)
     const joinedIds = new Set(callParts.map(p => p.user_id));
     const ringingPeers = (isDm && inThisCall)
       ? (isGroup ? (dm.members || []) : (dm?.peer ? [dm.peer] : [])).filter(u => u && u.id !== SO.user?.id && !joinedIds.has(u.id))
       : [];
     const callStagePeers = [
       ...ringingPeers.map(u => ({
-        user_id: u.id, username: u.username, display_name: u.display_name, avatar_color: u.avatar_color,
+        user_id: u.id, username: u.username, display_name: u.display_name,
+        avatar_color: u.avatar_color, avatar_url: u.avatar_url || null,
         ringing: true, speaking: false, muted: false, deafened: false,
       })),
       ...callParts.map(p => ({ ...p, ringing: false })),
     ];
-    const callStageHtml = isDm && callParts.length > 0 ? `
+    const pingVal = SO.voice.pingMs || 0;
+    const callStageHtml = callActive ? `
       <div class="call-stage" id="callStage">
-        <span class="call-stage-pill${ringingPeers.length && callParts.length === 1 ? '' : ' live'}">
-          <span class="dm-dot on"></span>
-          ${ringingPeers.length && callParts.length === 1 ? 'Ringing…' : (SO.voice.pingMs > 0 ? `Voice · ${SO.voice.pingMs} ms` : 'Voice Connected')}
-        </span>
         <div class="call-stage-peers">
-          ${callStagePeers.map(p => `
-            <button class="call-peer${p.speaking ? ' speaking' : ''}${p.ringing ? ' ringing' : ''}" data-call-peer="${esc(p.user_id)}" title="${p.user_id === SO.user?.id ? 'You' : p.ringing ? 'Ringing…' : 'Click to adjust volume (0–300%) or mute'}">
-              <span class="call-peer-av" style="background:${avatarColor(p.avatar_color)}">
-                ${esc(initial(p.display_name || p.username))}
-                ${p.deafened ? `<span class="call-peer-badge">${icon('headphones')}</span>` : p.muted ? `<span class="call-peer-badge">${icon('mute')}</span>` : ''}
+          ${callStagePeers.map(p => {
+            const pName = p.display_name || p.username;
+            const volSaved = SO.peerVolumes.get(p.user_id);
+            const volHint = p.user_id === SO.user?.id ? 'You' : p.ringing ? 'Ringing…' : (volSaved?.muted ? 'Muted for you' : volSaved && Math.round(volSaved.volume * 100) !== 100 ? `${Math.round(volSaved.volume * 100)}%` : '');
+            return `<button class="call-peer${p.speaking ? ' speaking' : ''}${p.ringing ? ' ringing' : ''}" data-call-peer="${esc(p.user_id)}" title="${p.user_id === SO.user?.id ? esc(pName) : p.ringing ? `${esc(pName)} · Ringing…` : `${esc(pName)} — click to adjust volume (0–300%)`}" aria-label="${esc(pName)}">
+              <span class="call-peer-av">
+                <span class="call-peer-circle" style="background:${avatarColor(p.avatar_color)}">${avatarInner(pName, p.avatar_url)}</span>
+                ${p.deafened ? `<span class="call-peer-badge" title="Deafened">${icon('deafenOff')}</span>` : p.muted ? `<span class="call-peer-badge" title="Muted">${icon('micOff')}</span>` : ''}
+                ${p.ringing ? '<span class="call-peer-ringpill">Ringing…</span>' : ''}
               </span>
-              <span class="call-peer-name">${esc(p.display_name || p.username)}</span>
-              ${p.ringing ? '<span class="call-peer-sub">Ringing…</span>' : ''}
-            </button>
-          `).join('')}
+              <span class="call-peer-tip">${esc(pName)}${volHint ? ` · ${esc(volHint)}` : ''}</span>
+            </button>`;
+          }).join('')}
         </div>
         <div class="call-dock">
           ${inThisCall ? `
             <div class="call-pill">
               <div class="call-ctl-grp">
-                <button class="call-ctl${SO.voice.muted ? ' off' : ''}" id="csMute" title="${SO.voice.muted ? 'Unmute microphone' : 'Mute microphone'}" aria-label="Mute microphone">${icon(SO.voice.muted ? 'mute' : 'mic')}</button>
+                <button class="call-ctl${SO.voice.muted ? ' off' : ''}" id="csMute" title="${SO.voice.muted ? 'Unmute microphone' : 'Mute microphone'}" aria-label="Mute microphone">${icon(SO.voice.muted ? 'micOff' : 'mic')}</button>
                 <button class="call-ctl-chev" id="csMicMenu" title="Microphone &amp; Auto-Gain options" aria-label="Microphone options" aria-haspopup="menu">${icon('chevron')}</button>
               </div>
               <span class="call-pill-sep"></span>
               <div class="call-ctl-grp">
-                <button class="call-ctl${SO.voice.deafened ? ' off' : ''}" id="csDeafen" title="${SO.voice.deafened ? 'Undeafen audio' : 'Deafen audio'}" aria-label="Deafen audio">${icon('headphones')}</button>
-                <button class="call-ctl-chev" id="csOutMenu" title="Output device &amp; volume" aria-label="Output device options" aria-haspopup="menu">${icon('chevron')}</button>
+                <button class="call-ctl${SO.voice.deafened ? ' off' : ''}" id="csDeafen" title="${SO.voice.deafened ? 'Undeafen audio' : 'Deafen audio'}" aria-label="Deafen audio">${icon(SO.voice.deafened ? 'deafenOff' : 'headphones')}</button>
+                <button class="call-ctl-chev" id="csOutMenu" title="Output device" aria-label="Output device options" aria-haspopup="menu">${icon('chevron')}</button>
               </div>
             </div>
-            <button class="call-hangup" id="csLeave" title="Disconnect call" aria-label="Disconnect call">${icon('phoneOff')}</button>
+            <div class="call-pill">
+              <button class="call-ctl" id="csClip" title="Save instant clip now" aria-label="Save instant clip">${icon('film')}</button>
+              <button class="call-ctl" id="csBoost" title="Voice Boost, Auto-Gain &amp; Noise Suppression" aria-label="Voice audio controls" aria-haspopup="menu">${icon('sliders')}</button>
+              <button class="call-ctl live" id="csPing" title="${pingVal > 0 ? `Voice Connected · ${pingVal} ms · 48 kbps Opus` : 'Voice Connected · 48 kbps Opus'}" aria-label="Voice connection quality">${icon('bars')}</button>
+              <button class="call-ctl" id="csMore" title="More call options" aria-label="More call options" aria-haspopup="menu">${icon('more')}</button>
+            </div>
+            <button class="call-hangup" id="csLeave" title="Disconnect" aria-label="Disconnect call">${icon('phoneOff')}</button>
           ` : `
             <button class="btn btn-success call-join-big" id="csJoin">${icon('phone')}Join Call</button>
           `}
@@ -1388,7 +1496,7 @@
     const renderRosterRow = (m, off) => `
       <button class="sq-member-row${off ? ' off' : ''}" data-roster-user="${esc(m.user.username)}" data-roster-id="${esc(m.user.id)}">
         <span class="dm-av-wrap" style="width:25px;height:25px">
-          <span class="acct-av" style="background:${avatarColor(m.user.avatar_color)}">${esc(initial(m.user.display_name || m.user.username))}</span>
+          <span class="acct-av" style="background:${avatarColor(m.user.avatar_color)}">${avatarInner(m.user.display_name || m.user.username, m.user.avatar_url)}</span>
           <span class="dm-av-dot${m.user.online ? ' on' : ''}"></span>
         </span>
         <span class="sq-item-name">${esc(m.user.display_name || m.user.username)}</span>
@@ -1414,21 +1522,27 @@
     const prevInput = $('#chatInput', stage)?.value || '';
     const wasFocused = document.activeElement?.id === 'chatInput';
 
+    const topLead = isGroup
+      ? icon('users')
+      : isDm && dm?.peer
+        ? `<span class="top-av" style="background:${avatarColor(dm.peer.avatar_color)}">${avatarInner(dm.peer.display_name || dm.peer.username, dm.peer.avatar_url)}</span>`
+        : icon('hash');
+
     stage.innerHTML = `
       <header class="topbar">
         <h1 class="page-title">
-          ${isGroup ? icon('users') : isDm ? `<span class="dm-dot${dm?.peer?.online ? ' on' : ''}"></span>` : icon('hash')}
+          ${topLead}
           <span>${esc(title)}</span>
           ${isGroup ? `<span class="page-count">${dm.members?.length || 2} members</span>`
             : isDm && dm?.peer ? `<span class="page-count">@${esc(dm.peer.username)}</span>` : ''}
         </h1>
         ${isGroup ? `
-          <button class="btn btn-ghost" id="grpAddBtn">${icon('userPlus')}Add Friend</button>
+          <button class="icon-btn" id="grpAddBtn" title="Add friend to group">${icon('userPlus')}</button>
           <button class="icon-btn" id="grpRenameBtn" title="Rename group">${icon('pencil')}</button>
         ` : ''}
-        ${isDm ? `
-          <button class="btn ${inThisCall ? 'btn-danger' : callParts.length ? 'btn-success' : 'btn-primary'}" id="dmCallBtn">
-            ${icon(inThisCall ? 'phoneOff' : 'phone')}${inThisCall ? 'Leave Call' : callParts.length ? 'Join Call' : 'Voice Call'}
+        ${isDm && !inThisCall ? `
+          <button class="btn ${callParts.length ? 'btn-success' : 'btn-primary'}" id="dmCallBtn">
+            ${icon('phone')}${callParts.length ? 'Join Call' : 'Voice Call'}
           </button>
         ` : ''}
         ${(!isDm || isGroup) ? `
@@ -1486,38 +1600,33 @@
     $('#csLeave', stage)?.addEventListener('click', toggleCall);
     $('#csMute', stage)?.addEventListener('click', () => call('setVoiceMute', { muted: !SO.voice.muted }).then(applyVoiceState).catch(e => toast(e.message, 'error')));
     $('#csDeafen', stage)?.addEventListener('click', () => call('setVoiceDeafen', { deafened: !SO.voice.deafened }).then(applyVoiceState).catch(e => toast(e.message, 'error')));
-    $('#csMicMenu', stage)?.addEventListener('click', async e => {
-      const anchor = e.currentTarget;
-      await loadAudioDevices();
-      const s = S.state?.settings || {};
-      const agc = s.voiceAutoGain !== false;
-      const ns = s.voiceNoiseSuppression !== false;
-      const curIn = s.voiceInputDevice || '';
-      openMenu([
-        { label: 'Auto Gain Control (Discord loudness)', checked: agc, run: () => call('setVoiceQuick', { autoGain: !agc }).catch(err => toast(err.message, 'error')) },
-        { label: 'AI Noise Suppression (RNNoise)', checked: ns, run: () => call('setVoiceQuick', { noiseSuppression: !ns }).catch(err => toast(err.message, 'error')) },
-        '-',
-        { label: 'System default microphone', checked: !curIn, run: () => call('setVoiceQuick', { inputDevice: '' }).catch(err => toast(err.message, 'error')) },
-        ...SO.audioDevices.inputs.map(name => ({
-          label: name, checked: curIn === name, run: () => call('setVoiceQuick', { inputDevice: name }).catch(err => toast(err.message, 'error')),
-        })),
-        '-',
-        { label: 'Voice Settings…', icon: 'sliders', run: () => navigateTo('settings') },
-      ], { anchor });
+    $('#csMicMenu', stage)?.addEventListener('click', e => openMicQuickMenu(e.currentTarget));
+    $('#csOutMenu', stage)?.addEventListener('click', e => openOutputQuickMenu(e.currentTarget));
+    $('#csBoost', stage)?.addEventListener('click', e => openMicQuickMenu(e.currentTarget));
+    $('#csClip', stage)?.addEventListener('click', () => {
+      call('saveClip', { duration: 30, quality: 'full' })
+        .then(() => toast('Saving instant clip…', 'success'))
+        .catch(e => toast(e.message, 'error'));
     });
-    $('#csOutMenu', stage)?.addEventListener('click', async e => {
-      const anchor = e.currentTarget;
-      await loadAudioDevices();
-      const s = S.state?.settings || {};
-      const curOut = s.voiceOutputDevice || '';
+    $('#csPing', stage)?.addEventListener('click', e => {
+      const ms = SO.voice.pingMs || 0;
+      const mode = SO.voice.transport || 'UDP';
       openMenu([
-        { label: 'System default output', checked: !curOut, run: () => call('setVoiceQuick', { outputDevice: '' }).catch(err => toast(err.message, 'error')) },
-        ...SO.audioDevices.outputs.map(name => ({
-          label: name, checked: curOut === name, run: () => call('setVoiceQuick', { outputDevice: name }).catch(err => toast(err.message, 'error')),
-        })),
+        { label: ms > 0 ? `Latency: ${ms} ms (${mode})` : `Connected (${mode})`, icon: 'wifi', disabled: true, run: () => {} },
+        { label: 'Codec: 48 kbps Opus VoIP · AGC Active', icon: 'vol', disabled: true, run: () => {} },
         '-',
-        { label: 'Voice Settings…', icon: 'sliders', run: () => navigateTo('settings') },
-      ], { anchor });
+        { label: 'Voice & Audio Settings…', icon: 'sliders', run: () => navigateTo('settings') },
+      ], { anchor: e.currentTarget });
+    });
+    $('#csMore', stage)?.addEventListener('click', e => {
+      openMenu([
+        ...(isGroup ? [{ label: 'Add Friend to Group…', icon: 'userPlus', run: () => openAddGroupMemberModal(dm) }]
+          : isDm && dm?.peer ? [{ label: 'Start Group Call with Friend…', icon: 'users', run: () => openNewDmOrGroupModal([dm.peer.username]) }] : []),
+        { label: 'Change Profile Picture…', icon: 'camera', run: () => openProfileModal(true) },
+        { label: 'Voice & Audio Settings…', icon: 'sliders', run: () => navigateTo('settings') },
+        '-',
+        { label: 'Disconnect Call', icon: 'phoneOff', danger: true, run: toggleCall },
+      ], { anchor: e.currentTarget });
     });
     $('#grpAddBtn', stage)?.addEventListener('click', () => openAddGroupMemberModal(dm));
     $('#grpRenameBtn', stage)?.addEventListener('click', () => openRenameGroupModal(dm));
@@ -1737,7 +1846,7 @@
     return `<div class="chat-msg${grouped ? '' : ' first'}${SO.editingMsg?.id === m.id ? ' editing' : ''}" data-mid="${esc(m.id)}">
       ${grouped
         ? `<span class="chat-av-spacer">${esc(shortTime)}</span>`
-        : `<span class="chat-av" style="background:${avatarColor(m.author_color)}">${esc(initial(m.author_name))}</span>`}
+        : `<span class="chat-av" style="background:${avatarColor(m.author_color)}">${avatarInner(m.author_name, m.author_avatar_url)}</span>`}
       <div class="chat-body">
         ${replyHtml}
         ${!grouped ? `<div class="chat-head">
@@ -1877,7 +1986,7 @@
       if (!comments.length) { listEl.innerHTML = '<div class="muted" style="font-size:12px">No comments yet.</div>'; return; }
       listEl.innerHTML = comments.map(c => `
         <div class="chat-msg first" style="padding:3px 0">
-          <span class="chat-av" style="width:24px;height:24px;font-size:11px;background:${avatarColor(c.avatar_color)}">${esc(initial(c.display_name || c.username))}</span>
+          <span class="chat-av" style="width:24px;height:24px;font-size:11px;background:${avatarColor(c.avatar_color)}">${avatarInner(c.display_name || c.username, c.avatar_url)}</span>
           <div class="chat-body">
             <div class="chat-head">
               <span class="chat-author" style="font-size:12.5px;color:${avatarColor(c.avatar_color)}">${esc(c.display_name || c.username)}</span>
@@ -1960,7 +2069,7 @@
             ${friends.map(f => `
               <label class="pick-row">
                 <input type="checkbox" value="${esc(f.user.username)}"${selected.has(f.user.username) ? ' checked' : ''}>
-                <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${esc(initial(f.user.display_name || f.user.username))}</span>
+                <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${avatarInner(f.user.display_name || f.user.username, f.user.avatar_url)}</span>
                 <span class="pick-row-meta"><b>${esc(f.user.display_name || f.user.username)}</b><span>@${esc(f.user.username)}</span></span>
               </label>
             `).join('')}
@@ -2061,7 +2170,7 @@
         <label><span>Friend's @username</span><input class="field" id="mGm" placeholder="username" maxlength="32" autofocus></label>
         ${available.length ? `<div class="pick-list">${available.map(f => `
           <button class="pick-row" type="button" data-quick-add="${esc(f.user.username)}">
-            <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${esc(initial(f.user.display_name || f.user.username))}</span>
+            <span class="acct-av" style="background:${avatarColor(f.user.avatar_color)}">${avatarInner(f.user.display_name || f.user.username, f.user.avatar_url)}</span>
             <span class="pick-row-meta"><b>${esc(f.user.display_name || f.user.username)}</b><span>@${esc(f.user.username)}</span></span>
           </button>
         `).join('')}</div>` : ''}
@@ -2202,14 +2311,206 @@
     renderAllSocial();
   }
 
-  function openProfileModal() {
+  function applyUserUpdate(user) {
+    if (!user?.id) return;
+    if (SO.user?.id === user.id) {
+      SO.user = { ...SO.user, ...user };
+      if (S.state) S.state.account = SO.user;
+    }
+    for (const f of SO.friends) {
+      if (f.user.id === user.id) f.user = { ...f.user, ...user };
+    }
+    for (const dm of SO.dms) {
+      if (dm.peer?.id === user.id) dm.peer = { ...dm.peer, ...user };
+      for (let i = 0; i < (dm.members || []).length; i++) {
+        if (dm.members[i].id === user.id) dm.members[i] = { ...dm.members[i], ...user };
+      }
+    }
+    if (SO.squadDetail?.members) {
+      for (const m of SO.squadDetail.members) {
+        if (m.user.id === user.id) m.user = { ...m.user, ...user };
+      }
+    }
+    for (const p of SO.voice.peers || []) {
+      if (p.userId === user.id) {
+        p.displayName = user.display_name;
+        p.avatarColor = user.avatar_color;
+        p.avatarUrl = user.avatar_url || null;
+      }
+    }
+    for (const r of SO.voice.rooms || []) {
+      for (const p of r.participants || []) {
+        if (p.user_id === user.id) {
+          p.display_name = user.display_name;
+          p.avatar_color = user.avatar_color;
+          p.avatar_url = user.avatar_url || null;
+        }
+      }
+    }
+    for (const list of SO.messages.values()) {
+      for (const m of list) {
+        if (m.author_id === user.id) {
+          m.author_name = user.display_name;
+          m.author_color = user.avatar_color;
+          m.author_avatar_url = user.avatar_url || null;
+        }
+      }
+    }
+    renderAllSocial();
+  }
+
+  function openAvatarCropModal(file, onUploaded) {
+    if (!file || !file.type.startsWith('image/')) {
+      toast('Please select an image file (PNG, JPG, WebP, or GIF)', 'error');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toast('Image must be smaller than 10 MB', 'error');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const SIZE = 240;
+        const MASK_INSET = 14;
+        const CROP_R = (SIZE - MASK_INSET * 2) / 2;
+        const baseScale = (CROP_R * 2) / Math.min(img.naturalWidth || 1, img.naturalHeight || 1);
+        let zoom = 1;
+        let ox = 0, oy = 0;
+
+        const cm = openModal({
+          title: 'Edit Profile Picture',
+          body: `<div class="crop-wrap">
+            <div class="crop-stage" id="cropStage">
+              <canvas id="cropCanvas" width="${SIZE}" height="${SIZE}"></canvas>
+              <div class="crop-mask"></div>
+            </div>
+            <label class="crop-zoom">
+              <span>Zoom</span>
+              <input type="range" id="cropZoom" min="1" max="3" step="0.02" value="1">
+            </label>
+            <p class="prof-av-hint">Drag to reposition · Scroll or slide to zoom</p>
+            <p class="field-error" id="cropErr" hidden></p>
+          </div>`,
+          actions: [{ label: 'Cancel' }, { label: 'Apply', kind: 'primary', run: apply }],
+        });
+
+        const stageEl = $('#cropStage', cm.el);
+        const canvas = $('#cropCanvas', cm.el);
+        const ctx = canvas.getContext('2d');
+        const zoomIn = $('#cropZoom', cm.el);
+        const errEl = $('#cropErr', cm.el);
+
+        const clampOffset = () => {
+          const s = baseScale * zoom;
+          const halfW = (img.naturalWidth * s) / 2;
+          const halfH = (img.naturalHeight * s) / 2;
+          const maxX = Math.max(0, halfW - CROP_R);
+          const maxY = Math.max(0, halfH - CROP_R);
+          ox = clamp(ox, -maxX, maxX);
+          oy = clamp(oy, -maxY, maxY);
+        };
+        const draw = () => {
+          clampOffset();
+          ctx.clearRect(0, 0, SIZE, SIZE);
+          const s = baseScale * zoom;
+          const dw = img.naturalWidth * s;
+          const dh = img.naturalHeight * s;
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(img, SIZE / 2 - dw / 2 + ox, SIZE / 2 - dh / 2 + oy, dw, dh);
+          zoomIn.style.setProperty('--p', `${((zoom - 1) / 2) * 100}%`);
+        };
+        draw();
+
+        zoomIn.addEventListener('input', () => { zoom = clamp(+zoomIn.value, 1, 3); draw(); });
+        stageEl.addEventListener('wheel', e => {
+          e.preventDefault();
+          zoom = clamp(zoom + (e.deltaY < 0 ? 0.1 : -0.1), 1, 3);
+          zoomIn.value = String(zoom);
+          draw();
+        }, { passive: false });
+
+        let drag = null;
+        stageEl.addEventListener('pointerdown', e => {
+          drag = { x: e.clientX, y: e.clientY, ox, oy };
+          stageEl.classList.add('dragging');
+          stageEl.setPointerCapture(e.pointerId);
+        });
+        stageEl.addEventListener('pointermove', e => {
+          if (!drag) return;
+          ox = drag.ox + (e.clientX - drag.x);
+          oy = drag.oy + (e.clientY - drag.y);
+          draw();
+        });
+        const endDrag = () => { drag = null; stageEl.classList.remove('dragging'); };
+        stageEl.addEventListener('pointerup', endDrag);
+        stageEl.addEventListener('pointercancel', endDrag);
+
+        async function apply() {
+          cm.busy = true;
+          errEl.hidden = true;
+          try {
+            const OUT = 256;
+            const outCanvas = document.createElement('canvas');
+            outCanvas.width = OUT;
+            outCanvas.height = OUT;
+            const octx = outCanvas.getContext('2d');
+            octx.imageSmoothingEnabled = true;
+            octx.imageSmoothingQuality = 'high';
+            const ratio = OUT / (CROP_R * 2);
+            const s = baseScale * zoom * ratio;
+            const dw = img.naturalWidth * s;
+            const dh = img.naturalHeight * s;
+            octx.drawImage(img, OUT / 2 - dw / 2 + ox * ratio, OUT / 2 - dh / 2 + oy * ratio, dw, dh);
+            let dataUrl = outCanvas.toDataURL('image/webp', 0.9);
+            let contentType = 'image/webp';
+            if (!dataUrl.startsWith('data:image/webp')) {
+              dataUrl = outCanvas.toDataURL('image/png');
+              contentType = 'image/png';
+            }
+            const updated = await call('uploadAvatar', { dataBase64: dataUrl, contentType });
+            applyUserUpdate(updated);
+            cm.close();
+            if (onUploaded) onUploaded(updated);
+            toast('Profile picture updated!', 'success');
+          } catch (e) {
+            errEl.textContent = e.message;
+            errEl.hidden = false;
+          } finally {
+            cm.busy = false;
+          }
+        }
+      };
+      img.onerror = () => toast('Could not read that image file', 'error');
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function openProfileModal(autoPickPhoto = false) {
     if (!SO.user) return;
     let pickedColor = avatarColor(SO.user.avatar_color);
     const m = openModal({
       title: 'Edit Profile',
       body: `<div class="form-stack">
+        <div class="prof-av-row">
+          <button type="button" class="prof-av-btn" id="mpAvBtn" style="background:${pickedColor}" title="Change profile picture">
+            <span id="mpAvContent" style="width:100%;height:100%;display:grid;place-items:center">${avatarInner(SO.user.display_name || SO.user.username, SO.user.avatar_url)}</span>
+            <span class="prof-av-ov">${icon('camera')}<span>Change</span></span>
+          </button>
+          <div class="prof-av-acts">
+            <div class="prof-av-acts-row">
+              <button type="button" class="btn btn-primary" id="mpUploadBtn">${icon('upload')}Upload Photo</button>
+              <button type="button" class="btn btn-ghost" id="mpRemoveBtn"${SO.user.avatar_url ? '' : ' hidden'}>Remove</button>
+            </div>
+            <span class="prof-av-hint">PNG, JPG, WebP, or GIF · Cropped to a crisp circle</span>
+          </div>
+          <input type="file" id="mpFileIn" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+        </div>
         <label><span>Display name</span><input class="field" id="mpName" value="${esc(SO.user.display_name || SO.user.username)}" maxlength="40" autofocus></label>
-        <div style="font-size:12px;color:var(--text-2)">Avatar color</div>
+        <div style="font-size:12px;color:var(--text-2)">Accent &amp; fallback color</div>
         <div class="sq-swatches" id="mpSwatches">
           ${SERVER_COLORS.map(c => `<button type="button" class="sq-swatch${c.toLowerCase() === pickedColor.toLowerCase() ? ' on' : ''}" data-c="${c}" style="background:${c}" aria-label="${c}"></button>`).join('')}
         </div>
@@ -2218,20 +2519,50 @@
       actions: [{ label: 'Cancel' }, { label: 'Save', kind: 'primary', run: submit }],
     });
     const inp = $('#mpName', m.el), err = $('#mErr', m.el);
+    const avBtn = $('#mpAvBtn', m.el), avContent = $('#mpAvContent', m.el);
+    const fileIn = $('#mpFileIn', m.el), rmBtn = $('#mpRemoveBtn', m.el);
+
+    const refreshPreview = () => {
+      avBtn.style.background = SO.user?.avatar_url ? '#14151a' : pickedColor;
+      avContent.innerHTML = avatarInner(inp.value.trim() || SO.user.display_name || SO.user.username, SO.user?.avatar_url);
+      if (rmBtn) rmBtn.hidden = !SO.user?.avatar_url;
+    };
+
+    const triggerPick = () => { fileIn.value = ''; fileIn.click(); };
+    avBtn.addEventListener('click', triggerPick);
+    $('#mpUploadBtn', m.el).addEventListener('click', triggerPick);
+    fileIn.addEventListener('change', () => {
+      const f = fileIn.files?.[0];
+      if (f) openAvatarCropModal(f, () => refreshPreview());
+    });
+    rmBtn?.addEventListener('click', async () => {
+      m.busy = true;
+      try {
+        const updated = await call('removeAvatar');
+        applyUserUpdate(updated);
+        refreshPreview();
+        toast('Profile picture removed', 'info');
+      } catch (e) { err.textContent = e.message; err.hidden = false; }
+      finally { m.busy = false; }
+    });
+    inp.addEventListener('input', refreshPreview);
     $('#mpSwatches', m.el).addEventListener('click', e => {
       const b = e.target.closest('.sq-swatch');
       if (!b) return;
       pickedColor = b.dataset.c;
       for (const s of $$('.sq-swatch', m.el)) s.classList.toggle('on', s === b);
+      refreshPreview();
     });
+    if (autoPickPhoto) setTimeout(triggerPick, 40);
+
     async function submit() {
       const displayName = inp.value.trim();
       if (!displayName) { err.textContent = 'Display name can’t be empty'; err.hidden = false; return; }
       m.busy = true;
       try {
-        SO.user = await call('updateProfile', { displayName, avatarColor: pickedColor });
+        const updated = await call('updateProfile', { displayName, avatarColor: pickedColor });
+        applyUserUpdate(updated);
         m.close();
-        renderAllSocial();
         toast('Profile updated', 'success');
       } catch (e) { err.textContent = e.message; err.hidden = false; }
       finally { m.busy = false; }
@@ -2703,6 +3034,10 @@
         if (S.view === 'squads') renderSquadsView();
         break;
       }
+      case 'user_updated': {
+        if (ev.user) applyUserUpdate(ev.user);
+        break;
+      }
       case 'friend_updated': {
         if (ev.entry) {
           upsertFriend(ev.entry);
@@ -2735,10 +3070,14 @@
      ============================================================ */
   if (!isNative) {
     const now = Date.now();
-    const mockUser = { id: 'u-filip', username: 'filip', display_name: 'Filip', avatar_color: '#e5484d', created_at: now - 864e5 * 20, online: true };
-    const mockFendo = { id: 'u-fendo', username: 'fendo', display_name: 'Fendo', avatar_color: '#60a5fa', created_at: now - 864e5 * 12, online: true };
-    const mockBajci = { id: 'u-bajci', username: 'bajciboss', display_name: 'Bajci', avatar_color: '#46d68f', created_at: now - 864e5 * 10, online: true };
-    const mockMuff = { id: 'u-muff', username: '2muff', display_name: '2muff', avatar_color: '#f0a43c', created_at: now - 864e5 * 4, online: false };
+    const mockPortrait = (bg1, bg2, face, accent) => `data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${bg1}"/><stop offset="1" stop-color="${bg2}"/></linearGradient></defs><rect width="120" height="120" fill="url(#g)"/><circle cx="60" cy="46" r="22" fill="${face}"/><path d="M22 118c4-26 20-38 38-38s34 12 38 38z" fill="${accent}"/></svg>`)}`;
+    const avFilip = mockPortrait('#e5484d', '#7f1d1d', '#fde68a', '#1f2937');
+    const avFendo = mockPortrait('#3b82f6', '#1e3a8a', '#e0f2fe', '#0f172a');
+    const avBajci = mockPortrait('#10b981', '#065f46', '#d1fae5', '#111827');
+    const mockUser = { id: 'u-filip', username: 'filip', display_name: 'Filip', avatar_color: '#e5484d', avatar_url: avFilip, created_at: now - 864e5 * 20, online: true };
+    const mockFendo = { id: 'u-fendo', username: 'fendo', display_name: 'Fendo', avatar_color: '#60a5fa', avatar_url: avFendo, created_at: now - 864e5 * 12, online: true };
+    const mockBajci = { id: 'u-bajci', username: 'bajciboss', display_name: 'Bajci', avatar_color: '#46d68f', avatar_url: avBajci, created_at: now - 864e5 * 10, online: true };
+    const mockMuff = { id: 'u-muff', username: '2muff', display_name: '2muff', avatar_color: '#f0a43c', avatar_url: null, created_at: now - 864e5 * 4, online: false };
     const mockSquads = [
       { id: 'sq-1', name: 'Late Night Stack', invite_code: 'SZNSWCXN', icon_color: '#e5484d', owner_id: mockUser.id, created_at: now - 864e5 * 5, member_count: 4, clip_count: 2 },
       { id: 'sq-2', name: 'CS2 Premier', invite_code: 'CS2PRMR9', icon_color: '#6366f1', owner_id: mockFendo.id, created_at: now - 864e5 * 2, member_count: 3, clip_count: 1 },
@@ -2750,16 +3089,16 @@
       channelLabel: location.hash.includes('groupcall') ? 'Friday Stack' : location.hash.includes('incall') ? 'Ranked Comms' : null,
       muted: false, deafened: false, speaking: true, pingMs: 21,
       peers: [
-        { userId: mockFendo.id, username: 'fendo', displayName: 'Fendo', avatarColor: '#60a5fa', speakerId: 2, muted: false, deafened: false, speaking: true, localVolume: 1.15, localMuted: false },
-        { userId: mockBajci.id, username: 'bajciboss', displayName: 'Bajci', avatarColor: '#46d68f', speakerId: 3, muted: true, deafened: false, speaking: false, localVolume: 1, localMuted: false },
+        { userId: mockFendo.id, username: 'fendo', displayName: 'Fendo', avatarColor: '#60a5fa', avatarUrl: avFendo, speakerId: 2, muted: false, deafened: false, speaking: true, localVolume: 1.15, localMuted: false },
+        { userId: mockBajci.id, username: 'bajciboss', displayName: 'Bajci', avatarColor: '#46d68f', avatarUrl: avBajci, speakerId: 3, muted: true, deafened: false, speaking: false, localVolume: 1, localMuted: false },
       ],
       rooms: [
         { channel_id: 'vc-1', squad_id: 'sq-1', participants: [
-          { user_id: mockFendo.id, username: 'fendo', display_name: 'Fendo', avatar_color: '#60a5fa', speaker_id: 2, muted: false, deafened: false, speaking: true },
+          { user_id: mockFendo.id, username: 'fendo', display_name: 'Fendo', avatar_color: '#60a5fa', avatar_url: avFendo, speaker_id: 2, muted: false, deafened: false, speaking: true },
         ] },
         { channel_id: 'grp-1', squad_id: null, participants: [
-          { user_id: mockFendo.id, username: 'fendo', display_name: 'Fendo', avatar_color: '#60a5fa', speaker_id: 2, muted: false, deafened: false, speaking: true },
-          { user_id: mockBajci.id, username: 'bajciboss', display_name: 'Bajci', avatar_color: '#46d68f', speaker_id: 3, muted: true, deafened: false, speaking: false },
+          { user_id: mockFendo.id, username: 'fendo', display_name: 'Fendo', avatar_color: '#60a5fa', avatar_url: avFendo, speaker_id: 2, muted: false, deafened: false, speaking: true },
+          { user_id: mockBajci.id, username: 'bajciboss', display_name: 'Bajci', avatar_color: '#46d68f', avatar_url: avBajci, speaker_id: 3, muted: true, deafened: false, speaking: false },
         ] },
       ],
     };
@@ -2784,9 +3123,9 @@
         { id: 'm-2', channel_id: 'ch-1', author_id: mockUser.id, author_name: 'Filip', author_color: '#e5484d', content: 'Joining in 2 mins, just posted that Ascent 1v4 to the album', created_at: now - 900e3, reply_to_id: 'm-1', reply_to_author: 'Fendo', reply_to_preview: 'Hop in Ranked Comms, we need one more', reactions: [] },
       ],
       'grp-1': [
-        { id: 'gm-1', channel_id: 'grp-1', author_id: mockFendo.id, author_name: 'Fendo', author_color: '#60a5fa', content: 'Started the Friday Stack call — jump in!', created_at: now - 600e3, reactions: [{ emoji: '🔥', count: 2, reacted_by_me: true }] },
-        { id: 'gm-2', channel_id: 'grp-1', author_id: mockBajci.id, author_name: 'Bajci', author_color: '#46d68f', content: 'Grabbing water, muted for 30s', created_at: now - 420e3, reply_to_id: 'gm-1', reply_to_author: 'Fendo', reply_to_preview: 'Started the Friday Stack call — jump in!', edited_at: now - 400e3, reactions: [{ emoji: '😂', count: 1, reacted_by_me: false }] },
-        { id: 'gm-3', channel_id: 'grp-1', author_id: mockUser.id, author_name: 'Filip', author_color: '#e5484d', content: 'On my way, just trimmed that Mirage clip', created_at: now - 120e3, reactions: [] },
+        { id: 'gm-1', channel_id: 'grp-1', author_id: mockFendo.id, author_name: 'Fendo', author_color: '#60a5fa', author_avatar_url: avFendo, content: 'Started the Friday Stack call — jump in!', created_at: now - 600e3, reactions: [{ emoji: '🔥', count: 2, reacted_by_me: true }] },
+        { id: 'gm-2', channel_id: 'grp-1', author_id: mockBajci.id, author_name: 'Bajci', author_color: '#46d68f', author_avatar_url: avBajci, content: 'Grabbing water, muted for 30s', created_at: now - 420e3, reply_to_id: 'gm-1', reply_to_author: 'Fendo', reply_to_preview: 'Started the Friday Stack call — jump in!', edited_at: now - 400e3, reactions: [{ emoji: '😂', count: 1, reacted_by_me: false }] },
+        { id: 'gm-3', channel_id: 'grp-1', author_id: mockUser.id, author_name: 'Filip', author_color: '#e5484d', author_avatar_url: avFilip, content: 'On my way, just trimmed that Mirage clip', created_at: now - 120e3, reactions: [] },
       ],
     };
     let mockFriends = [
@@ -2796,11 +3135,13 @@
     ];
 
     window.__mockSocialApi = {
-      serverHealth: () => ({ status: 'ok', version: '2.2.0' }),
+      serverHealth: () => ({ status: 'ok', version: '2.4.0' }),
       authLogin: ({ username }, _, ctx) => { signedIn = true; mockUser.username = username; mockUser.display_name = username; ctx.state.account = mockUser; ctx.state.wsConnected = true; return mockUser; },
       authRegister: ({ username, displayName }, _, ctx) => { signedIn = true; mockUser.username = username; mockUser.display_name = displayName || username; ctx.state.account = mockUser; ctx.state.wsConnected = true; return mockUser; },
       authLogout: (_, __, ctx) => { signedIn = false; ctx.state.account = null; ctx.state.wsConnected = false; return null; },
       updateProfile: ({ displayName, avatarColor }) => Object.assign(mockUser, { display_name: displayName || mockUser.display_name, avatar_color: avatarColor || mockUser.avatar_color }),
+      uploadAvatar: ({ dataBase64 }) => Object.assign(mockUser, { avatar_url: dataBase64 }),
+      removeAvatar: () => Object.assign(mockUser, { avatar_url: null }),
       listSquads: () => signedIn ? mockSquads : [],
       getSquad: ({ squadId }) => ({
         squad: mockSquads.find(s => s.id === squadId) || mockSquads[0],
@@ -2926,6 +3267,9 @@
         }
         if (location.hash.includes('ringing')) {
           startRinging({ channel_id: 'dm-1', channel_name: 'Fendo', is_group: false, caller: mockFendo });
+        }
+        if (location.hash.includes('profile')) {
+          openProfileModal(false);
         }
       }
       renderSidebarSocial();

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use bytes::Bytes;
 use liteclip_protocol::{
-    ChannelKind, DEFAULT_HTTP_PORT, DEFAULT_UDP_VOICE_PORT, ServerEvent, SquadDetail,
+    ChannelKind, DEFAULT_HTTP_PORT, DEFAULT_UDP_VOICE_PORT, ServerEvent, SquadDetail, UserPublic,
     VoiceParticipant, VoiceRoomState,
 };
 use parking_lot::RwLock;
@@ -188,6 +188,7 @@ struct VoicePeer {
     username: String,
     display_name: String,
     avatar_color: String,
+    avatar_url: Option<String>,
     speaker_id: u32,
     udp_token: u64,
     muted: bool,
@@ -205,6 +206,7 @@ impl VoicePeer {
             username: self.username.clone(),
             display_name: self.display_name.clone(),
             avatar_color: self.avatar_color.clone(),
+            avatar_url: self.avatar_url.clone(),
             speaker_id: self.speaker_id,
             muted: self.muted,
             deafened: self.deafened,
@@ -239,6 +241,7 @@ pub struct VoiceJoinParams {
     pub username: String,
     pub display_name: String,
     pub avatar_color: String,
+    pub avatar_url: Option<String>,
     pub muted: bool,
     pub deafened: bool,
     pub ws_tx: mpsc::Sender<WsOut>,
@@ -352,6 +355,7 @@ impl VoiceHub {
             username: p.username,
             display_name: p.display_name,
             avatar_color: p.avatar_color,
+            avatar_url: p.avatar_url,
             speaker_id,
             udp_token,
             muted: p.muted,
@@ -584,6 +588,24 @@ impl VoiceHub {
             ws_targets,
         })
     }
+
+    /// Updates a user's display name / avatar color / avatar URL in any active voice room.
+    pub fn update_user_profile(
+        &self,
+        user_id: &str,
+        display_name: &str,
+        avatar_color: &str,
+        avatar_url: Option<String>,
+    ) -> Option<(String, VoiceParticipant)> {
+        let mut inner = self.inner.write();
+        let channel_id = inner.user_index.get(user_id)?.clone();
+        let room = inner.rooms.get_mut(&channel_id)?;
+        let peer = room.iter_mut().find(|p| p.user_id == user_id)?;
+        peer.display_name = display_name.to_string();
+        peer.avatar_color = avatar_color.to_string();
+        peer.avatar_url = avatar_url;
+        Some((channel_id, peer.to_participant()))
+    }
 }
 
 // ---- Shared AppState ----
@@ -646,6 +668,14 @@ impl AppState {
         self.attachments_dir().join(att_id)
     }
 
+    pub fn avatars_dir(&self) -> PathBuf {
+        self.data_dir.join("avatars")
+    }
+
+    pub fn avatar_path(&self, user_id: &str, ext: &str) -> PathBuf {
+        self.avatars_dir().join(format!("{user_id}.{ext}"))
+    }
+
     pub fn build_squad_detail(&self, squad_id: &str) -> DbResult<SquadDetail> {
         let squad = self.db.get_squad(squad_id)?;
         let mut members = self.db.get_squad_members(squad_id)?;
@@ -699,6 +729,31 @@ impl AppState {
                 online,
             };
             self.ws_hub.send_to_users(&peers, &ev, None);
+        }
+    }
+
+    pub fn broadcast_user_updated(&self, user: &UserPublic) {
+        let mut targets = self.db.get_presence_peers(&user.id).unwrap_or_default();
+        if !targets.iter().any(|id| id == &user.id) {
+            targets.push(user.id.clone());
+        }
+        let ev = ServerEvent::UserUpdated { user: user.clone() };
+        self.ws_hub.send_to_users(&targets, &ev, None);
+
+        if let Some((channel_id, participant)) = self.voice_hub.update_user_profile(
+            &user.id,
+            &user.display_name,
+            &user.avatar_color,
+            user.avatar_url.clone(),
+        ) {
+            self.broadcast_to_channel(
+                &channel_id,
+                &ServerEvent::VoiceUserUpdated {
+                    channel_id: channel_id.clone(),
+                    participant,
+                },
+                None,
+            );
         }
     }
 }
