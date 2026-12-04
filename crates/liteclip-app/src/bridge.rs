@@ -851,6 +851,73 @@ pub fn run_command(b: &Arc<AppBackend>, cmd: &str, a: &Value) -> Result<Value> {
             Ok(serde_json::to_value(uploaded)?)
         }
 
+        "postClipToChannel" => {
+            let local_id = req_str(a, "clipId")?.to_string();
+            let channel_id = req_str(a, "channelId")?.to_string();
+            let content = a
+                .get("content")
+                .or_else(|| a.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let reply_to_id = a
+                .get("replyToId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let start = a.get("start").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let end = a.get("end").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+            let cfg = b.cfg.lock().clone();
+            let exe = require_ffmpeg(b)?;
+            let enc = b.recorder.lock().encoder(&cfg, Some(&exe));
+            let entry = b.library.get(&cfg, &local_id)?;
+            let info = b.library.info(&cfg, &local_id).ok();
+
+            let b_p = Arc::clone(b);
+            let id_p = local_id.clone();
+            let (prepared_path, is_temp) = share::prepare_for_squad(
+                &exe,
+                enc.as_ref(),
+                &entry.path,
+                info.as_ref(),
+                start,
+                end,
+                &move |frac| {
+                    let pct = (frac * 55.0).clamp(0.0, 55.0);
+                    b_p.send_progress(
+                        "squadUpload",
+                        Some(&id_p),
+                        pct,
+                        &format!("Preparing clip… {}%", pct as i32),
+                    );
+                },
+            )?;
+
+            b.send_progress("squadUpload", Some(&local_id), 65.0, "Uploading clip to chat…");
+            let upload_res = b
+                .rt
+                .block_on(b.client.upload_attachment(&channel_id, &prepared_path));
+            if is_temp {
+                let _ = std::fs::remove_file(&prepared_path);
+            }
+            let att = upload_res?;
+            b.send_progress("squadUpload", Some(&local_id), 95.0, "Sending message…");
+
+            let mut msg = b.rt.block_on(b.client.send_message(
+                &channel_id,
+                SendMessageRequest {
+                    content,
+                    clip_id: None,
+                    attachment_id: Some(att.id),
+                    reply_to_id,
+                },
+            ))?;
+            hydrate_message(&b.client, &mut msg);
+            Ok(serde_json::to_value(msg)?)
+        }
+
         "deleteSquadClip" => {
             let clip_id = req_str(a, "clipId")?;
             b.rt.block_on(b.client.delete_clip(clip_id))?;

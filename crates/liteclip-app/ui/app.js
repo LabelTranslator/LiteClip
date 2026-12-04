@@ -528,7 +528,7 @@ function clipMenu(c, at) {
     { label: 'Rename', icon: 'pencil', hint: 'F2', disabled: busy, run: () => renameDialog(c) },
     { label: c.favorite ? 'Unfavorite' : 'Favorite', icon: 'star', run: () => setFavorite(c, !c.favorite) },
     '-',
-    { label: 'Post to Squad', icon: 'users', disabled: !!jobFor('squadUpload', c.id), run: () => window.__socialPostClip?.(c) },
+    { label: 'Share to Chat / Server', icon: 'users', disabled: !!jobFor('squadUpload', c.id), run: () => window.__socialPostClip?.(c) },
     { label: 'Copy for Discord', icon: 'chat', disabled: !!jobFor('discord', c.id), run: () => copyForDiscord(c) },
     { label: 'Get link', icon: 'link', disabled: !!jobFor('link', c.id), run: () => quickLink(c) },
     { label: 'Show in folder', icon: 'folder', run: () => showInFolder(c) },

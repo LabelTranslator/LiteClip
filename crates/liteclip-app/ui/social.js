@@ -2212,7 +2212,7 @@
           ` : `
             <form class="chat-composer" id="chatForm">
               <button class="icon-btn" type="button" id="chatAttachBtn" title="Attach file">${icon('paperclip')}</button>
-              ${!isDm && SO.squadClips.length ? `<button class="icon-btn" type="button" id="chatShareClipBtn" title="Share a Squad clip">${icon('film')}</button>` : ''}
+              ${(S.clips.length || (!isDm && SO.squadClips.length)) ? `<button class="icon-btn" type="button" id="chatShareClipBtn" title="Share a clip">${icon('film')}</button>` : ''}
               <textarea class="field chat-textarea" id="chatInput" rows="1" placeholder="${SO.editingMsg ? 'Edit message…' : `Message ${isDm ? esc(title) : '#' + esc(title)}`}" autocomplete="off"></textarea>
               <button class="icon-btn" type="button" id="chatEmojiBtn" title="Insert emoji" aria-label="Insert emoji">${icon('smile')}</button>
               <button class="btn btn-primary" type="submit">${icon(SO.editingMsg ? 'check' : 'send')}${SO.editingMsg ? 'Save' : 'Send'}</button>
@@ -2441,16 +2441,23 @@
       } catch (e) { toast(e.message, 'error'); }
     });
     $('#chatShareClipBtn', stage)?.addEventListener('click', () => {
-      openMenu(SO.squadClips.slice(0, 12).map(c => ({
-        label: c.title, icon: 'film', run: async () => {
-          try {
-            const msg = await call('sendMessage', { channelId: chId, content: '', clipId: c.id, replyToId: SO.replyTo?.id });
-            SO.replyTo = null;
-            pushMessage(msg);
-            renderChatStage(stage, true, isDm);
-          } catch (e) { toast(e.message, 'error'); }
-        },
-      })), { anchor: $('#chatShareClipBtn', stage) });
+      if (!isDm && SO.squadClips.length) {
+        openMenu([
+          ...(S.clips.length ? [{ label: 'Share from My Clips…', icon: 'upload', run: () => openShareLocalClipToChannelModal(chId, title, isDm) }, '-'] : []),
+          ...SO.squadClips.slice(0, 12).map(c => ({
+            label: c.title, icon: 'film', run: async () => {
+              try {
+                const msg = await call('sendMessage', { channelId: chId, content: '', clipId: c.id, replyToId: SO.replyTo?.id });
+                SO.replyTo = null;
+                pushMessage(msg);
+                renderChatStage(stage, true, isDm);
+              } catch (e) { toast(e.message, 'error'); }
+            },
+          })),
+        ], { anchor: $('#chatShareClipBtn', stage) });
+      } else {
+        openShareLocalClipToChannelModal(chId, title, isDm);
+      }
     });
     $('#chatEmojiBtn', stage)?.addEventListener('click', e => {
       openEmojiPicker(e.currentTarget, em => {
@@ -2718,8 +2725,11 @@
 
     let attHtml = '';
     if (m.attachment) {
-      if ((m.attachment.content_type || '').startsWith('image/')) {
+      const ct = (m.attachment.content_type || '').toLowerCase();
+      if (ct.startsWith('image/')) {
         attHtml = `<img class="chat-att-img" src="${esc(m.attachment.url)}" data-url="${esc(m.attachment.url)}" alt="${esc(m.attachment.filename)}" loading="lazy">`;
+      } else if (ct.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/i.test(m.attachment.filename || '')) {
+        attHtml = `<video class="chat-att-video" src="${esc(m.attachment.url)}" controls preload="metadata" playsinline></video>`;
       } else {
         attHtml = `<a class="chat-att-file" href="${esc(m.attachment.url)}" target="_blank">${icon('paperclip')}<span>${esc(m.attachment.filename)}</span><span class="muted">${fmtSize(m.attachment.size_bytes)}</span></a>`;
       }
@@ -4028,27 +4038,99 @@
     });
   }
 
-  async function openPostClipModal(clip, trim) {
-    if (!SO.user) { toast('Sign in to post clips to a Server', 'info'); navigateTo('squads'); return; }
-    if (!SO.squads.length) await loadSocialData();
-    if (!SO.squads.length) { toast('Create or join a Server first', 'info'); navigateTo('squads'); return; }
+  function openShareLocalClipToChannelModal(channelId, channelLabel, isDm) {
+    if (!S.clips.length) { toast('Record or add a clip first in Clips', 'info'); return; }
+    const sorted = S.clips.slice().sort((a, b) => b.created - a.created).slice(0, 30);
+    const m = openModal({
+      title: `Share Clip to ${channelLabel}`,
+      cls: 'wide',
+      body: `<div class="pick-list">
+        ${sorted.map(c => `
+          <button class="pick-row" data-pick-ch-clip="${esc(c.id)}">
+            <div class="chat-embed-thumb" style="width:84px">${c.thumb ? `<img src="${esc(c.thumb)}" alt="">` : icon('film')}</div>
+            <div class="friend-info"><b>${esc(c.title)}</b><span>${esc([c.game, c.duration ? fmtDur(c.duration) : '', fmtSize(c.size)].filter(Boolean).join(' · '))}</span></div>
+          </button>
+        `).join('')}
+      </div>`,
+      actions: [{ label: 'Cancel' }],
+    });
+    m.el.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-pick-ch-clip]');
+      if (!btn) return;
+      const clip = S.clips.find(x => x.id === btn.dataset.pickChClip);
+      m.close();
+      if (!clip) return;
+      try {
+        await flushAudioMix();
+        toast(`Uploading “${clip.title}”…`, 'info');
+        const msg = await runJob('squadUpload', clip.id, 'postClipToChannel', {
+          clipId: clip.id,
+          channelId,
+          content: clip.title,
+          replyToId: SO.replyTo?.id,
+        }, { text: `Sharing to ${channelLabel}…` });
+        SO.replyTo = null;
+        if (msg) {
+          pushMessage(msg);
+          if (S.view === 'squads' && activeChannel() === channelId) renderSquadStage(true);
+        }
+        toast(`Shared clip to ${channelLabel}!`, 'success');
+      } catch (err) { toast('Upload failed: ' + err.message, 'error'); }
+    });
+  }
 
-    const defaultSq = SO.activeSquadId || SO.squads[0].id;
-    let detail = SO.squadDetail?.squad?.id === defaultSq ? SO.squadDetail : await call('getSquad', { squadId: defaultSq }).catch(() => null);
+  async function openPostClipModal(clip, trim) {
+    if (!SO.user) { toast('Sign in to share clips', 'info'); navigateTo('squads'); return; }
+    if (!SO.squads.length && !SO.dms.length) await loadSocialData();
+    if (!SO.squads.length && !SO.dms.length) {
+      toast('Start a Group Chat, DM, or Server first', 'info');
+      navigateTo('squads');
+      return;
+    }
+
+    const defaultDest = SO.space === 'home' && SO.activeDm?.channel_id
+      ? `dm:${SO.activeDm.channel_id}`
+      : SO.activeSquadId
+        ? `sq:${SO.activeSquadId}`
+        : SO.dms.length
+          ? `dm:${SO.dms[0].channel_id}`
+          : `sq:${SO.squads[0].id}`;
+
+    const initSquadId = defaultDest.startsWith('sq:') ? defaultDest.slice(3) : (SO.squads[0]?.id || null);
+    let detail = initSquadId
+      ? (SO.squadDetail?.squad?.id === initSquadId ? SO.squadDetail : await call('getSquad', { squadId: initSquadId }).catch(() => null))
+      : null;
+
+    const dmOpts = SO.dms.map(d => {
+      const val = `dm:${d.channel_id}`;
+      const label = d.is_group ? `${dmTitle(d)} (Group · ${(d.members || []).length})` : dmTitle(d);
+      return `<option value="${esc(val)}"${val === defaultDest ? ' selected' : ''}>${esc(label)}</option>`;
+    }).join('');
+    const sqOpts = SO.squads.map(s => {
+      const val = `sq:${s.id}`;
+      return `<option value="${esc(val)}"${val === defaultDest ? ' selected' : ''}>${esc(s.name)}</option>`;
+    }).join('');
 
     const m = openModal({
-      title: 'Post to Squad',
+      title: 'Share Clip',
       cls: 'wide',
       body: `<div class="form-stack">
-        <label><span>Title</span><input class="field" id="pcTitle" value="${esc(clip.title)}" maxlength="96" autofocus></label>
-        <label><span>Server (Squad)</span><select class="field" id="pcSquad">${SO.squads.map(s => `<option value="${esc(s.id)}"${s.id === defaultSq ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
-        <label><span>Album (optional)</span><select class="field" id="pcAlbum"></select></label>
-        <label><span>Also post in text channel (optional)</span><select class="field" id="pcChannel"></select></label>
+        <label><span>Title / Caption</span><input class="field" id="pcTitle" value="${esc(clip.title)}" maxlength="96" autofocus></label>
+        <label><span>Destination</span><select class="field" id="pcDest">
+          ${dmOpts ? `<optgroup label="Group Chats &amp; Direct Messages">${dmOpts}</optgroup>` : ''}
+          ${sqOpts ? `<optgroup label="Servers (Squads)">${sqOpts}</optgroup>` : ''}
+        </select></label>
+        <label id="pcAlbumWrap"><span>Album (optional)</span><select class="field" id="pcAlbum"></select></label>
+        <label id="pcChannelWrap"><span>Also post in text channel (optional)</span><select class="field" id="pcChannel"></select></label>
         ${trim ? `<p class="muted" style="font-size:12px">Will upload your selected trim (${fmtDur(trim.start)} – ${fmtDur(trim.end)}).</p>` : ''}
         <p class="field-error" id="pcErr" hidden></p>
       </div>`,
-      actions: [{ label: 'Cancel' }, { label: 'Post clip', kind: 'primary', run: submit }],
+      actions: [{ label: 'Cancel' }, { label: 'Share clip', kind: 'primary', run: submit }],
     });
+
+    const destSel = $('#pcDest', m.el);
+    const albWrap = $('#pcAlbumWrap', m.el);
+    const chWrap = $('#pcChannelWrap', m.el);
 
     const fillSubSelects = d => {
       const albSel = $('#pcAlbum', m.el), chSel = $('#pcChannel', m.el);
@@ -4056,28 +4138,59 @@
       albSel.innerHTML = `<option value="">None (All Clips)</option>${albs.map(a => `<option value="${esc(a.id)}"${a.id === SO.activeAlbumId ? ' selected' : ''}>${esc(a.name)}</option>`).join('')}`;
       chSel.innerHTML = `<option value="">Don't post to chat</option>${chs.map(c => `<option value="${esc(c.id)}">#${esc(c.name)}</option>`).join('')}`;
     };
+    const syncDestMode = async () => {
+      const val = destSel.value || '';
+      const isSq = val.startsWith('sq:');
+      albWrap.hidden = !isSq;
+      chWrap.hidden = !isSq;
+      if (isSq) {
+        const sqId = val.slice(3);
+        if (detail?.squad?.id !== sqId) {
+          detail = await call('getSquad', { squadId: sqId }).catch(() => null);
+        }
+        fillSubSelects(detail);
+      }
+    };
     fillSubSelects(detail);
-    $('#pcSquad', m.el).addEventListener('change', async e => {
-      try { detail = await call('getSquad', { squadId: e.target.value }); fillSubSelects(detail); } catch {}
-    });
+    syncDestMode();
+    destSel.addEventListener('change', syncDestMode);
 
     async function submit() {
       const title = $('#pcTitle', m.el).value.trim() || clip.title;
-      const squadId = $('#pcSquad', m.el).value;
-      const albumId = $('#pcAlbum', m.el).value || undefined;
-      const channelId = $('#pcChannel', m.el).value || undefined;
+      const dest = destSel.value || '';
       m.close();
       try {
         await flushAudioMix();
-        const uploaded = await runJob('squadUpload', clip.id, 'postClipToSquad', {
-          clipId: clip.id, squadId, albumId, channelId, title,
-          start: trim?.start ?? 0, end: trim?.end ?? 0,
-        }, { text: 'Posting to Squad…' });
-        if (SO.activeSquadId === squadId) {
-          SO.squadClips.unshift(uploaded);
-          if (S.view === 'squads' && SO.space === 'squad' && SO.section === 'clips') renderSquadStage();
+        if (dest.startsWith('dm:')) {
+          const channelId = dest.slice(3);
+          const dm = SO.dms.find(d => d.channel_id === channelId);
+          const targetName = dm ? dmTitle(dm) : 'chat';
+          const msg = await runJob('squadUpload', clip.id, 'postClipToChannel', {
+            clipId: clip.id,
+            channelId,
+            content: title,
+            start: trim?.start ?? 0,
+            end: trim?.end ?? 0,
+          }, { text: `Sharing to ${targetName}…` });
+          if (msg) {
+            pushMessage(msg);
+            if (S.view === 'squads' && activeChannel() === channelId) renderSquadStage(true);
+          }
+          toast(`Shared clip to ${targetName}!`, 'success');
+        } else if (dest.startsWith('sq:')) {
+          const squadId = dest.slice(3);
+          const albumId = $('#pcAlbum', m.el).value || undefined;
+          const channelId = $('#pcChannel', m.el).value || undefined;
+          const uploaded = await runJob('squadUpload', clip.id, 'postClipToSquad', {
+            clipId: clip.id, squadId, albumId, channelId, title,
+            start: trim?.start ?? 0, end: trim?.end ?? 0,
+          }, { text: 'Posting to Squad…' });
+          if (SO.activeSquadId === squadId) {
+            SO.squadClips.unshift(uploaded);
+            if (S.view === 'squads' && SO.space === 'squad' && SO.section === 'clips') renderSquadStage();
+          }
+          toast('Posted clip to Squad!', 'success');
         }
-        toast('Posted clip to Squad!', 'success');
       } catch (e) { toast('Upload failed: ' + e.message, 'error'); }
     }
   }
