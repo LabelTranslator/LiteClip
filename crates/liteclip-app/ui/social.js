@@ -89,6 +89,7 @@
     incomingCallAt: 0,
     incomingCallSawParticipants: false,
     callStartedAt: new Map(), // channelId -> { by, ts }
+    callRinging: new Map(), // channelId -> { ids: Set<userId>, until: number, timer: number }
     ringTimer: 0,
     ringStopTimer: 0,
 
@@ -438,6 +439,9 @@
       SO.revealedBlockedMsgs.clear();
       SO.messages.clear();
       SO.unread.clear();
+      for (const r of SO.callRinging.values()) clearTimeout(r.timer);
+      SO.callRinging.clear();
+      SO.callStartedAt.clear();
       SO.initialDataLoaded = false;
       renderAllSocial();
       toast('Signed out', 'info');
@@ -667,6 +671,93 @@
     });
   }
 
+  /* Discord-style right-click profile menu (Profile, Message, Call, User Volume slider, Mute, Block, Kick) */
+  function openUserContextMenu(user, { at, anchor, align = 'left', squadId = null, canKick = false } = {}) {
+    if (!user || !user.id || user.id === SO.user?.id) return;
+    closeVolPop();
+    const uid = user.id;
+    const uname = user.username || user.display_name || 'user';
+    const livePeer = (SO.voice.peers || []).find(p => p.userId === uid);
+    const saved = SO.peerVolumes.get(uid) || {
+      volume: livePeer?.localVolume ?? 1,
+      muted: !!livePeer?.localMuted,
+    };
+    let curVol = saved.volume ?? 1;
+    let curMuted = !!saved.muted;
+    const blocked = isBlocked(uid);
+
+    const volRow = h(`<div class="menu-vol">
+      <div class="menu-vol-head">
+        <span>User Volume</span>
+        <button type="button" class="menu-vol-val" title="Click to reset to 100%"></button>
+      </div>
+      <input type="range" min="0" max="3" step="0.05" aria-label="User volume">
+    </div>`);
+    const slider = $('input', volRow);
+    const valBtn = $('.menu-vol-val', volRow);
+    let muteBtnEl = null;
+
+    const syncAudioUi = (vol, muted) => {
+      curVol = vol;
+      curMuted = muted;
+      SO.peerVolumes.set(uid, { volume: vol, muted });
+      slider.value = muted ? 0 : vol;
+      slider.style.setProperty('--p', `${clamp((muted ? 0 : vol) / 3, 0, 1) * 100}%`);
+      valBtn.textContent = muted ? 'Muted' : `${Math.round(vol * 100)}%`;
+      if (muteBtnEl) {
+        const prevChk = $('.check', muteBtnEl);
+        if (muted && !prevChk) muteBtnEl.insertAdjacentHTML('beforeend', icon('check', 'check'));
+        else if (!muted && prevChk) prevChk.remove();
+      }
+    };
+    syncAudioUi(curVol, curMuted);
+
+    slider.addEventListener('input', () => {
+      const v = clamp(+slider.value, 0, 3);
+      const m = v <= 0.001;
+      syncAudioUi(m ? (curVol || 1) : v, m);
+      call('setPeerVolume', { userId: uid, volume: v }).catch(() => {});
+      call('setPeerMuted', { userId: uid, muted: m }).catch(() => {});
+    });
+    valBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      syncAudioUi(1, false);
+      call('setPeerVolume', { userId: uid, volume: 1 }).catch(() => {});
+      call('setPeerMuted', { userId: uid, muted: false }).catch(() => {});
+    });
+
+    openMenu([
+      { label: 'View Profile', icon: 'user', run: () => openUserProfileModal(user, { squadId, canKick }) },
+      { label: `Message @${uname}`, icon: 'chat', run: () => openDmByUsername(uname, false) },
+      { label: `Voice Call @${uname}`, icon: 'phone', run: () => openDmByUsername(uname, true) },
+      '-',
+      {
+        label: 'Mute',
+        icon: 'mute',
+        checked: curMuted,
+        keepOpen: true,
+        run: btn => {
+          muteBtnEl = btn;
+          const nextMuted = !curMuted;
+          syncAudioUi(curVol || 1, nextMuted);
+          call('setPeerMuted', { userId: uid, muted: nextMuted }).catch(() => {});
+        },
+      },
+      { el: volRow },
+      '-',
+      { label: 'Start Group Chat…', icon: 'users', run: () => openNewDmOrGroupModal([uname]) },
+      { label: `Copy @${uname}`, icon: 'copy', run: () => call('copyText', { text: uname }).then(() => toast('Username copied', 'success')) },
+      '-',
+      { label: blocked ? `Unblock @${uname}` : `Block @${uname}`, icon: 'ban', danger: !blocked, run: () => blocked ? unblockUserById(uid, uname) : blockUserWithConfirm(user) },
+      ...(canKick && squadId ? [{ label: `Kick @${uname} from Server`, icon: 'logout', danger: true, run: () => kickMemberWithConfirm(squadId, user) }] : []),
+    ], at ? { at } : { anchor, align });
+    muteBtnEl = $('.menu .menu-item:has(svg) + .menu-vol') ? $('.menu .menu-item[role=menuitem]:nth-of-type(4)') : null;
+    // Locate the Mute menu button reliably by label so slider drag updates its checkmark too.
+    for (const b of $$('.menu .menu-item')) {
+      if ($('span', b)?.textContent === 'Mute') { muteBtnEl = b; break; }
+    }
+  }
+
   /* ============================================================
      Auth Gate (Zero fake passwords, crisp placeholder UX)
      ============================================================ */
@@ -740,8 +831,8 @@
       try {
         const user = await call(isReg ? 'authRegister' : 'authLogin', { username, displayName, password, serverUrl });
         SO.user = user;
-        await loadSocialData();
         renderAllSocial();
+        await loadSocialData();
         toast(`Welcome, ${user.display_name || user.username}!`, 'success');
       } catch (err) {
         errEl.textContent = err.message || 'Authentication failed';
@@ -759,40 +850,62 @@
     } catch {
       SO.serverHealth = { ok: false, version: '' };
     }
-    if (!SO.user && S.view === 'squads') renderSquadsView();
+    if (!SO.user && S.view === 'squads') {
+      const srvLeft = $('.auth-srv-left', E.squadsAuth);
+      if (srvLeft) {
+        const hStat = SO.serverHealth;
+        const dotCls = hStat === null ? '' : hStat.ok ? 'ok' : 'err';
+        const srvText = hStat === null ? 'Checking LiteClip Server…'
+          : hStat.ok ? `LiteClip Server online (v${hStat.version})`
+          : 'Server unreachable';
+        srvLeft.innerHTML = `<span class="auth-srv-dot ${dotCls}"></span><span>${esc(srvText)}</span>`;
+      } else {
+        renderSquadsView();
+      }
+    }
   }
 
   /* ============================================================
      Data Loading
      ============================================================ */
+  let socialLoadPromise = null;
   async function loadSocialData() {
     if (!SO.user) return;
+    if (socialLoadPromise) return socialLoadPromise;
     SO.initialDataLoaded = true;
-    syncMutedChannels();
-    const [sqRes, dmRes, frRes, blkRes] = await Promise.allSettled([
-      call('listSquads'),
-      call('listDms'),
-      call('listFriends'),
-      call('listBlocked'),
-    ]);
-    if (sqRes.status === 'fulfilled') SO.squads = sqRes.value || [];
-    if (dmRes.status === 'fulfilled') SO.dms = dmRes.value || [];
-    if (frRes.status === 'fulfilled') SO.friends = frRes.value || [];
-    if (blkRes.status === 'fulfilled') SO.blocked = blkRes.value || [];
+    socialLoadPromise = (async () => {
+      try {
+        syncMutedChannels();
+        const [sqRes, dmRes, frRes, blkRes] = await Promise.allSettled([
+          call('listSquads'),
+          call('listDms'),
+          call('listFriends'),
+          call('listBlocked'),
+        ]);
+        if (!SO.user) return;
+        if (sqRes.status === 'fulfilled') SO.squads = sqRes.value || [];
+        if (dmRes.status === 'fulfilled') SO.dms = dmRes.value || [];
+        if (frRes.status === 'fulfilled') SO.friends = frRes.value || [];
+        if (blkRes.status === 'fulfilled') SO.blocked = blkRes.value || [];
 
-    if (!SO.activeSquadId || !SO.squads.some(s => s.id === SO.activeSquadId)) {
-      SO.activeSquadId = SO.squads[0]?.id || null;
-    }
-    if (SO.space === 'squad' && !SO.activeSquadId) {
-      SO.space = 'home';
-    }
-    if (SO.activeSquadId) {
-      await loadSquadDetail(SO.activeSquadId);
-    } else {
-      SO.squadDetail = null;
-      SO.squadClips = [];
-    }
-    renderAllSocial();
+        if (!SO.activeSquadId || !SO.squads.some(s => s.id === SO.activeSquadId)) {
+          SO.activeSquadId = SO.squads[0]?.id || null;
+        }
+        if (SO.space === 'squad' && !SO.activeSquadId) {
+          SO.space = 'home';
+        }
+        if (SO.activeSquadId) {
+          await loadSquadDetail(SO.activeSquadId);
+        } else {
+          SO.squadDetail = null;
+          SO.squadClips = [];
+        }
+        renderAllSocial();
+      } finally {
+        socialLoadPromise = null;
+      }
+    })();
+    return socialLoadPromise;
   }
 
   async function loadSquadDetail(squadId) {
@@ -838,6 +951,40 @@
   /* ============================================================
      Voice Participant Helpers
      ============================================================ */
+  const RING_DURATION_MS = 35000;
+  function clearCallRinging(channelId) {
+    const prev = SO.callRinging.get(channelId);
+    if (prev?.timer) clearTimeout(prev.timer);
+    SO.callRinging.delete(channelId);
+  }
+  function startCallRinging(channelId, userIds) {
+    clearCallRinging(channelId);
+    const ids = new Set((userIds || []).filter(Boolean));
+    if (!ids.size) return;
+    const until = Date.now() + RING_DURATION_MS;
+    const timer = setTimeout(() => {
+      SO.callRinging.delete(channelId);
+      if (S.view === 'squads' && activeChannel() === channelId) renderSquadStage(false);
+    }, RING_DURATION_MS);
+    SO.callRinging.set(channelId, { ids, until, timer });
+  }
+  function syncCallRingingFromVoice() {
+    const now = Date.now();
+    for (const [chId, entry] of [...SO.callRinging.entries()]) {
+      if (now >= entry.until) {
+        clearCallRinging(chId);
+        continue;
+      }
+      const parts = voiceParticipantsFor(chId);
+      if (parts.length === 0 && SO.incomingCall?.channel_id !== chId) {
+        clearCallRinging(chId);
+        continue;
+      }
+      for (const p of parts) entry.ids.delete(p.user_id);
+      if (!entry.ids.size) clearCallRinging(chId);
+    }
+  }
+
   function voiceParticipantsFor(channelId) {
     const room = (SO.voice.rooms || []).find(r => r.channel_id === channelId);
     const list = room?.participants ? room.participants.map(p => ({ ...p })) : [];
@@ -873,6 +1020,13 @@
         }
       }
     }
+    const myId = SO.user?.id;
+    list.sort((a, b) => {
+      if (a.user_id === myId) return -1;
+      if (b.user_id === myId) return 1;
+      const byName = collator.compare(a.display_name || a.username || '', b.display_name || b.username || '');
+      return byName !== 0 ? byName : String(a.user_id).localeCompare(String(b.user_id));
+    });
     return list;
   }
 
@@ -1271,7 +1425,13 @@
         e.preventDefault();
         const parts = voiceParticipantsFor(peerBtn.dataset.vcCh);
         const peer = parts.find(p => p.user_id === peerBtn.dataset.vcPeer);
-        if (peer && peer.user_id !== SO.user?.id) openPeerVolumePopover(peer, peerBtn.getBoundingClientRect());
+        if (peer && peer.user_id !== SO.user?.id) {
+          const u = findKnownUserById(peer.user_id, {
+            id: peer.user_id, username: peer.username, display_name: peer.display_name,
+            avatar_color: peer.avatar_color, avatar_url: peer.avatar_url, online: true,
+          });
+          openUserContextMenu(u, { at: { x: e.clientX, y: e.clientY }, squadId: SO.activeSquadId });
+        }
         return;
       }
       const dmBtn = e.target.closest('[data-pick-dm]');
@@ -1804,16 +1964,18 @@
 
     // 1:1 Discord Black Call Tray right under merged topbar (with LiteClip quick clip & audio boost)
     const joinedIds = new Set(effectiveCallParts.map(p => p.user_id));
+    const ringEntry = isDm ? SO.callRinging.get(chId) : null;
+    const ringActive = !!(ringEntry && Date.now() < ringEntry.until);
     let ringingPeers = [];
-    if (isDm && inThisCall) {
+    if (isDm && inThisCall && ringActive) {
       ringingPeers = (isGroup ? (dm.members || []) : (dm?.peer ? [dm.peer] : []))
-        .filter(u => u && u.id !== SO.user?.id && !joinedIds.has(u.id));
+        .filter(u => u && u.id !== SO.user?.id && !joinedIds.has(u.id) && ringEntry.ids.has(u.id) && u.online);
     } else if (isIncomingHere) {
       const candidates = [];
       if (SO.user && !joinedIds.has(SO.user.id)) candidates.push(SO.user);
-      if (isGroup) {
+      if (isGroup && ringActive) {
         for (const u of (dm.members || [])) {
-          if (u && u.id !== SO.user?.id && !joinedIds.has(u.id)) candidates.push(u);
+          if (u && u.id !== SO.user?.id && !joinedIds.has(u.id) && ringEntry.ids.has(u.id) && u.online) candidates.push(u);
         }
       }
       ringingPeers = candidates;
@@ -1833,14 +1995,14 @@
           ${callStagePeers.map(p => {
             const pName = p.display_name || p.username;
             const volSaved = SO.peerVolumes.get(p.user_id);
-            const volHint = p.ringing ? 'Ringing…' : p.user_id === SO.user?.id ? 'You' : (volSaved?.muted ? 'Muted for you' : volSaved && Math.round(volSaved.volume * 100) !== 100 ? `${Math.round(volSaved.volume * 100)}%` : '');
-            return `<button class="call-peer${p.speaking ? ' speaking' : ''}${p.ringing ? ' ringing' : ''}" data-call-peer="${esc(p.user_id)}" title="${p.ringing ? `${esc(pName)} · Ringing…` : p.user_id === SO.user?.id ? esc(pName) : `${esc(pName)} — click to adjust volume (0–300%)`}" aria-label="${esc(pName)}">
+            const volHint = p.ringing ? '' : p.user_id === SO.user?.id ? 'You' : (volSaved?.muted ? 'Muted for you' : volSaved && Math.round(volSaved.volume * 100) !== 100 ? `Volume: ${Math.round(volSaved.volume * 100)}%` : 'Click to adjust volume');
+            return `<button class="call-peer${p.speaking ? ' speaking' : ''}${p.ringing ? ' ringing' : ''}" data-call-peer="${esc(p.user_id)}" aria-label="${esc(pName)}">
               <span class="call-peer-av">
                 <span class="call-peer-circle" style="background:${avatarColor(p.avatar_color)}">${avatarInner(pName, p.avatar_url)}</span>
                 ${p.deafened ? `<span class="call-peer-badge" title="Deafened">${icon('deafenOff')}</span>` : p.muted ? `<span class="call-peer-badge" title="Muted">${icon('micOff')}</span>` : ''}
-                ${p.ringing ? `<span class="call-peer-ringpill">${esc(pName)} · Ringing…</span>` : ''}
               </span>
-              <span class="call-peer-tip">${esc(pName)}${volHint ? ` · ${esc(volHint)}` : ''}</span>
+              <span class="call-peer-name">${esc(pName)}${p.ringing ? ' <span class="call-peer-ringtag">Ringing…</span>' : ''}</span>
+              ${volHint ? `<span class="call-peer-tip">${esc(volHint)}</span>` : ''}
             </button>`;
           }).join('')}
         </div>
@@ -1860,7 +2022,7 @@
             <div class="call-pill">
               <button class="call-ctl" id="csClip" title="Save instant clip now" aria-label="Save instant clip">${icon('film')}</button>
               <button class="call-ctl" id="csBoost" title="Voice Boost, Auto-Gain &amp; Echo Cancellation" aria-label="Voice audio controls" aria-haspopup="menu">${icon('sliders')}</button>
-              <button class="call-ctl live" id="csPing" title="${pingVal > 0 ? `Voice Connected · ${pingVal} ms · 48 kbps Opus` : 'Voice Connected · 48 kbps Opus'}" aria-label="Voice connection quality">${icon('bars')}</button>
+              <button class="call-ctl live" id="csPing" title="${pingVal > 0 ? `Voice Connected · ${pingVal} ms · 64 kbps Fullband Opus` : 'Voice Connected · 64 kbps Fullband Opus'}" aria-label="Voice connection quality">${icon('bars')}</button>
               <button class="call-ctl" id="csMore" title="More call options" aria-label="More call options" aria-haspopup="menu">${icon('more')}</button>
             </div>
             <button class="call-hangup" id="csLeave" title="Disconnect" aria-label="Disconnect call">${icon('phoneOff')}</button>
@@ -1976,14 +2138,20 @@
         ? `<span class="top-av" style="background:${avatarColor(dm.peer.avatar_color)}">${avatarInner(dm.peer.display_name || dm.peer.username, dm.peer.avatar_url)}</span>`
         : icon('hash');
 
+    let callSysInserted = !callSysHtml;
     const feedHtml = msgs.length
       ? msgs.map((m, i) => {
           const prev = msgs[i - 1];
+          let prefix = '';
+          if (!callSysInserted && callSys && m.created_at > callSys.ts) {
+            prefix = callSysHtml;
+            callSysInserted = true;
+          }
           const daySep = (!prev || !sameDay(prev.created_at, m.created_at))
             ? `<div class="chat-day-sep">${esc(formatDayDivider(m.created_at))}</div>`
             : '';
-          return daySep + buildMessageHtml(m, prev);
-        }).join('') + callSysHtml
+          return prefix + daySep + buildMessageHtml(m, prev);
+        }).join('') + (callSysInserted ? '' : callSysHtml)
       : (callSysHtml || `<div class="empty">
           <div class="empty-mark">${icon(isGroup ? 'users' : isDm ? 'chat' : 'hash')}</div>
           <h2>Start of ${isDm ? esc(title) : '#' + esc(title)}</h2>
@@ -2170,6 +2338,10 @@
       } else {
         if (!effectiveCallParts.length && SO.user) {
           SO.callStartedAt.set(chId, { by: SO.user.display_name || SO.user.username, ts: Date.now() });
+          const ringTargets = (isGroup ? (dm.members || []) : (dm?.peer ? [dm.peer] : []))
+            .filter(u => u && u.id !== SO.user?.id && u.online)
+            .map(u => u.id);
+          startCallRinging(chId, ringTargets);
         }
         call('joinVoice', { channelId: chId, label: isGroup ? title : `DM · ${title}` })
           .then(applyVoiceState)
@@ -2202,7 +2374,7 @@
       const mode = SO.voice.transport || 'UDP';
       openMenu([
         { label: ms > 0 ? `Latency: ${ms} ms (${mode})` : `Connected (${mode})`, icon: 'wifi', disabled: true, run: () => {} },
-        { label: 'Codec: 48 kbps Opus VoIP · AEC3 + AGC', icon: 'vol', disabled: true, run: () => {} },
+        { label: 'Codec: 64 kbps Fullband Opus (20 kHz) · AEC3 + AGC', icon: 'vol', disabled: true, run: () => {} },
         '-',
         { label: 'Voice & Audio Settings…', icon: 'sliders', run: () => navigateTo('settings') },
       ], { anchor: e.currentTarget });
@@ -2232,26 +2404,29 @@
         const peer = callParts.find(p => p.user_id === pbtn.dataset.callPeer);
         if (peer && peer.user_id !== SO.user?.id) openPeerVolumePopover(peer, pbtn.getBoundingClientRect());
       });
+      pbtn.addEventListener('contextmenu', e => {
+        e.preventDefault();
+        const uid = pbtn.dataset.callPeer;
+        if (!uid || uid === SO.user?.id) return;
+        const peer = callStagePeers.find(p => p.user_id === uid);
+        const u = findKnownUserById(uid, peer ? {
+          id: uid, username: peer.username, display_name: peer.display_name,
+          avatar_color: peer.avatar_color, avatar_url: peer.avatar_url, online: !peer.ringing,
+        } : null);
+        if (u) openUserContextMenu(u, { at: { x: e.clientX, y: e.clientY } });
+      });
     }
 
-    // Members roster click -> Profile / Message / Call / Block / Kick
+    // Members roster click / right-click -> Discord-style profile menu (Profile, Message, Call, User Volume, Mute, Block, Kick)
     const mySquadOwner = !isDm && SO.user && SO.squadDetail?.squad?.owner_id === SO.user.id;
     const openRosterMenu = (rrow, at) => {
       const uname = rrow.dataset.rosterUser, uid = rrow.dataset.rosterId, role = rrow.dataset.rosterRole;
       if (!uname || uid === SO.user?.id) return;
       const u = findKnownUserById(uid, { id: uid, username: uname, display_name: uname });
-      const blocked = isBlocked(uid);
       const canKick = mySquadOwner && role !== 'owner' && SO.activeSquadId;
-      openMenu([
-        { label: 'View Profile', icon: 'user', run: () => u && openUserProfileModal(u, { squadId: !isDm ? SO.activeSquadId : null, canKick }) },
-        { label: `Message @${uname}`, icon: 'chat', run: () => openDmByUsername(uname, false) },
-        { label: `Voice Call @${uname}`, icon: 'phone', run: () => openDmByUsername(uname, true) },
-        { label: 'Start Group Chat…', icon: 'users', run: () => openNewDmOrGroupModal([uname]) },
-        { label: `Copy @${uname}`, icon: 'copy', run: () => call('copyText', { text: uname }).then(() => toast('Username copied', 'success')) },
-        '-',
-        { label: blocked ? `Unblock @${uname}` : `Block @${uname}`, icon: 'ban', danger: !blocked, run: () => blocked ? unblockUserById(uid, uname) : blockUserWithConfirm(u) },
-        ...(canKick ? [{ label: `Kick @${uname} from Server`, icon: 'logout', danger: true, run: () => kickMemberWithConfirm(SO.activeSquadId, u) }] : []),
-      ], at ? { at } : { anchor: rrow, align: 'right' });
+      openUserContextMenu(u, at
+        ? { at, squadId: !isDm ? SO.activeSquadId : null, canKick }
+        : { anchor: rrow, align: 'right', squadId: !isDm ? SO.activeSquadId : null, canKick });
     };
     for (const rrow of $$('[data-roster-user]', stage)) {
       rrow.addEventListener('click', () => openRosterMenu(rrow, null));
@@ -2496,6 +2671,16 @@
           ],
         });
       }
+    });
+    feed?.addEventListener('contextmenu', e => {
+      const authorEl = e.target.closest('[data-author-uid]');
+      if (!authorEl) return;
+      const uid = authorEl.dataset.authorUid;
+      if (!uid || uid === SO.user?.id) return;
+      e.preventDefault();
+      const m = msgs.find(x => x.author_id === uid);
+      const u = findKnownUserById(uid, m ? { id: uid, username: m.author_name, display_name: m.author_name, avatar_color: m.author_color, avatar_url: m.author_avatar_url, online: false } : null);
+      if (u) openUserContextMenu(u, { at: { x: e.clientX, y: e.clientY }, squadId: !isDm ? SO.activeSquadId : null, canKick: mySquadOwner });
     });
   }
 
@@ -3976,6 +4161,7 @@
   function applyVoiceState(vs) {
     if (!vs) return;
     SO.voice = vs;
+    syncCallRingingFromVoice();
     if (SO.incomingCall && vs.connected && vs.channelId === SO.incomingCall.channel_id) stopRinging();
     if (SO.incomingCall) {
       const n = voiceParticipantsFor(SO.incomingCall.channel_id).length;
@@ -4028,8 +4214,9 @@
 
   window.__socialOnEvent = (event, data) => {
     if (event === 'authChanged') {
+      const prevId = SO.user?.id || null;
       SO.user = data?.user || null;
-      if (SO.user) loadSocialData();
+      if (SO.user && (!SO.initialDataLoaded || prevId !== SO.user.id)) loadSocialData();
       renderAllSocial();
     } else if (event === 'voiceState') {
       applyVoiceState(data);
@@ -4092,10 +4279,29 @@
         break;
       }
       case 'incoming_call': {
+        if (ev.channel_id) {
+          const dm = SO.dms.find(d => d.channel_id === ev.channel_id);
+          const ringIds = [];
+          if (SO.user?.id) ringIds.push(SO.user.id);
+          if (dm?.is_group) {
+            for (const u of (dm.members || [])) {
+              if (u && u.id !== ev.caller?.id && u.online) ringIds.push(u.id);
+            }
+          }
+          startCallRinging(ev.channel_id, ringIds);
+        }
         startRinging(ev);
         break;
       }
       case 'call_declined': {
+        if (ev.channel_id && ev.user_id) {
+          const ring = SO.callRinging.get(ev.channel_id);
+          if (ring) {
+            ring.ids.delete(ev.user_id);
+            if (!ring.ids.size) clearCallRinging(ev.channel_id);
+            if (S.view === 'squads' && activeChannel() === ev.channel_id) renderSquadStage(false);
+          }
+        }
         if (SO.voice.connected && SO.voice.channelId === ev.channel_id) {
           toast(`${ev.display_name || 'Friend'} declined the call`, 'info');
         }

@@ -856,10 +856,12 @@ mod imp {
             "$ws = New-Object -ComObject WScript.Shell; \
              $sc = $ws.CreateShortcut('{}'); \
              $sc.TargetPath = '{}'; \
+             $sc.IconLocation = '{},0'; \
              $sc.WorkingDirectory = '{}'; \
              $sc.Description = '{}'; \
              $sc.Save()",
             ps_escape(&link_path.to_string_lossy()),
+            ps_escape(&target_exe.to_string_lossy()),
             ps_escape(&target_exe.to_string_lossy()),
             ps_escape(&working_dir.to_string_lossy()),
             ps_escape(description),

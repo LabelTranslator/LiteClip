@@ -396,6 +396,11 @@ fn open_app_window(
         .with_visible(true);
 
     if let Some(icon) = load_window_icon() {
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowBuilderExtWindows;
+            wb = wb.with_taskbar_icon(Some(icon.clone()));
+        }
         wb = wb.with_window_icon(Some(icon));
     }
 

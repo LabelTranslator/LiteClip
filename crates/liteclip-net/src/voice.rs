@@ -150,7 +150,6 @@ pub fn list_output_devices() -> Vec<String> {
 struct SpeakerRxPipeline {
     jitter: JitterBuffer,
     decoder: OpusVoiceDecoder,
-    rx_agc: AutomaticGainControl,
 }
 
 impl SpeakerRxPipeline {
@@ -159,7 +158,6 @@ impl SpeakerRxPipeline {
         Some(Self {
             jitter: JitterBuffer::new(),
             decoder,
-            rx_agc: AutomaticGainControl::for_remote_speaker(),
         })
     }
 }
@@ -992,7 +990,7 @@ fn capture_tx_loop(
                 continue;
             }
 
-            // 1. Acoustic Echo Cancellation (WebRTC AEC3) BEFORE AGC & RNNoise so adaptive
+            // 1. Acoustic Echo Cancellation (WebRTC AEC3) BEFORE NS & AGC so adaptive
             //    echo filters see linear, un-compressed speaker-to-mic transfer characteristics.
             if settings.echo_cancellation
                 && let Some(ref mut aec_eng) = aec
@@ -1003,22 +1001,22 @@ fn capture_tx_loop(
                 hpf.process_in_place(&mut frame);
             }
 
-            // 2. Discord-style speech-aware AGC brings quiet mics up to -15.5 dBFS BEFORE RNNoise
-            //    so RNNoise separates voice cleanly instead of suppressing quiet speech!
-            if settings.auto_gain_control {
-                mic_agc.process_in_place(&mut frame);
-            }
-
-            // 3. Apply user manual input gain with transparent soft limiter.
-            apply_gain_in_place(&mut frame, settings.input_gain);
-
-            // 4. AI Noise Suppression (RNNoise).
-            let (processed, rnnoise_vad) = if settings.noise_suppression {
+            // 2. AI Noise Suppression (RNNoise with speech-preserving dry blend) BEFORE AGC
+            //    so AGC never boosts background room noise or reverb into the suppressor.
+            let (mut processed, rnnoise_vad) = if settings.noise_suppression {
                 let (out, prob) = suppressor.process_frame(&frame);
                 (out, Some(prob))
             } else {
                 (frame, None)
             };
+
+            // 3. Speech-aware AGC brings quiet mics up cleanly after noise removal.
+            if settings.auto_gain_control {
+                mic_agc.process_in_place(&mut processed);
+            }
+
+            // 4. Apply user manual input gain with transparent soft limiter.
+            apply_gain_in_place(&mut processed, settings.input_gain);
 
             let decision = vad.process(&processed, rnnoise_vad);
             let transmit = if settings.push_to_talk {
@@ -1126,16 +1124,13 @@ fn run_mixer_tick(shared: &Arc<VoiceShared>) {
         for (&speaker_id, pipeline) in pipelines.iter_mut() {
             match pipeline.jitter.pop() {
                 JitterPop::Packet(opus_bytes) => {
-                    if let Ok(mut pcm) = pipeline.decoder.decode_i16(&opus_bytes) {
-                        // Gently normalize quiet remote speakers toward Discord loudness.
-                        pipeline.rx_agc.process_in_place(&mut pcm);
+                    if let Ok(pcm) = pipeline.decoder.decode_i16(&opus_bytes) {
                         let (rms, _) = compute_rms_and_db(&pcm);
                         decoded_frames.push((speaker_id, pcm, rms));
                     }
                 }
                 JitterPop::Plc => {
-                    if let Ok(mut pcm) = pipeline.decoder.decode_plc() {
-                        pipeline.rx_agc.process_in_place(&mut pcm);
+                    if let Ok(pcm) = pipeline.decoder.decode_plc() {
                         let (rms, _) = compute_rms_and_db(&pcm);
                         decoded_frames.push((speaker_id, pcm, rms));
                     }

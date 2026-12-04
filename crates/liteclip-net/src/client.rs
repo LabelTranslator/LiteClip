@@ -841,6 +841,8 @@ impl SquadClient {
         if self.token().as_deref().unwrap_or("").trim().is_empty() {
             bail!("Cannot open WebSocket connection without an auth token");
         }
+        let rt = tokio::runtime::Handle::try_current()
+            .context("Cannot open WebSocket connection outside a Tokio runtime")?;
 
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -856,7 +858,7 @@ impl SquadClient {
         let base_url = Arc::clone(&self.base_url);
         let token = Arc::clone(&self.token);
 
-        tokio::spawn(ws_worker_loop(
+        rt.spawn(ws_worker_loop(
             base_url, token, out_rx, in_tx, connected, closed,
         ));
 
@@ -1299,5 +1301,76 @@ mod tests {
         handle.close();
         assert!(!handle.is_connected());
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+
+    #[test]
+    fn ws_connect_without_runtime_returns_err_instead_of_panicking() {
+        let client = SquadClient::new("http://127.0.0.1:1".into(), Some("secret-tok".into()));
+        let err = match client.connect_ws() {
+            Ok(_) => panic!("expected Err when no Tokio runtime is active"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("Tokio runtime"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn ws_connect_works_when_entering_runtime_from_os_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (addr, server) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let (mut sink, mut rx) = ws.split();
+                let _ = rx.next().await;
+                let auth_reply = serde_json::to_string(&ServerEvent::Authenticated {
+                    user_id: "u2".into(),
+                    username: "babycoach".into(),
+                    display_name: "babycoach".into(),
+                    udp_voice_port: 8481,
+                })
+                .unwrap();
+                let _ = sink.send(Message::Text(auth_reply.into())).await;
+                let _ = rx.next().await;
+            });
+            (addr, server)
+        });
+
+        // Mirrors the exact IPC worker thread sequence after `rt.block_on(client.register(...))`:
+        // the OS thread is outside Tokio and enters `rt` inside `AppBackend::connect_ws`.
+        let client = SquadClient::new(format!("http://{addr}"), Some("tok-reg".into()));
+        let (handle, mut incoming) = {
+            let _guard = rt.enter();
+            client.connect_ws().expect("connect_ws after entering runtime")
+        };
+
+        rt.block_on(async {
+            let first = tokio::time::timeout(Duration::from_secs(3), incoming.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(first, WsIncoming::Connected));
+
+            let second = tokio::time::timeout(Duration::from_secs(3), incoming.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                second,
+                WsIncoming::Event(ServerEvent::Authenticated { ref username, .. }) if username == "babycoach"
+            ));
+
+            handle.close();
+            let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        });
     }
 }

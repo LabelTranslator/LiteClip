@@ -457,8 +457,13 @@ impl AppBackend {
 
     pub fn connect_ws(self: &Arc<Self>) {
         self.disconnect_ws();
-        let Ok((handle, mut rx)) = self.client.connect_ws() else {
-            return;
+        let _rt_guard = self.rt.enter();
+        let (handle, mut rx) = match self.client.connect_ws() {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!("WebSocket connect skipped: {e:#}");
+                return;
+            }
         };
         *self.ws_handle.lock() = Some(handle);
         let b = Arc::clone(self);

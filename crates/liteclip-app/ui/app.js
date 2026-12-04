@@ -2105,11 +2105,12 @@ function openMenu(items, { at, anchor, align = 'left' }) {
   const el = h('<div class="menu" role="menu"></div>');
   for (const it of items) {
     if (it === '-') { el.append(h('<div class="menu-sep"></div>')); continue; }
+    if (it.el) { el.append(it.el); continue; }
     const b = h(`<button class="menu-item${it.danger ? ' danger' : ''}${it.sub ? ' two' : ''}" role="menuitem">${it.icon ? icon(it.icon) : ''}<span></span>${it.checked ? icon('check', 'check') : it.hint ? `<kbd>${it.hint}</kbd>` : ''}</button>`);
     $('span', b).textContent = it.label;
     if (it.sub) $('span', b).append(Object.assign(document.createElement('small'), { textContent: it.sub }));
     b.disabled = !!it.disabled;
-    b.addEventListener('click', () => { closeMenu(true); it.run(); });
+    b.addEventListener('click', () => { if (!it.keepOpen) closeMenu(true); it.run(b); });
     el.append(b);
   }
   document.body.append(el);

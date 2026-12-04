@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use nnnoiseless::DenoiseState;
-use opus2::{Application, Bandwidth, Bitrate, Channels, Decoder, Encoder, Signal};
+use opus2::{Application, Bandwidth, Bitrate, Channels, Decoder, Encoder};
 
 /// Voice pipeline sample rate (48 kHz, native for both RNNoise and Opus).
 pub const VOICE_SAMPLE_RATE: u32 = 48_000;
@@ -15,8 +15,8 @@ pub const AEC_FRAME_SAMPLES: usize = 480;
 /// RNNoise 10ms mono frame length at 48 kHz.
 pub const RNNOISE_FRAME_SAMPLES: usize = 480;
 
-/// Default VoIP Opus bitrate (48 kbps mono = crisp Discord-grade speech at ~120 bytes/packet).
-pub const DEFAULT_OPUS_BITRATE: i32 = 48_000;
+/// Default VoIP Opus bitrate (64 kbps mono Fullband = Discord-grade 20 kHz speech clarity).
+pub const DEFAULT_OPUS_BITRATE: i32 = 64_000;
 
 /// Default VAD hangover in 20ms frames (18 frames = 360ms so word endings never clip).
 pub const DEFAULT_VAD_HANGOVER_FRAMES: u32 = 18;
@@ -109,14 +109,14 @@ pub struct AutomaticGainControl {
 }
 
 impl AutomaticGainControl {
-    /// TX microphone AGC: boosts quiet mics up to +24 dB (`16x`) toward `-15.5 dBFS` speech loudness.
+    /// TX microphone AGC: gently brings quiet mics up to `-16.5 dBFS` without pumping room reverb.
     pub fn for_mic() -> Self {
         Self {
-            target_rms: 0.168,      // ~ -15.5 dBFS (matches Discord WebRTC AGC2)
-            min_gain: 0.25,         // -12 dB attenuation for shouting
-            max_gain: 16.0,         // +24 dB boost for quiet gaming headsets/USB mics
+            target_rms: 0.15,        // ~ -16.5 dBFS (clean headroom below soft limiter)
+            min_gain: 0.25,          // -12 dB attenuation for shouting
+            max_gain: 10.0,          // +20 dB max boost (avoids dragging up room reverb)
             speech_gate_rms: 0.0022, // ~ -53 dBFS floor
-            gain: 2.0,              // Start slightly boosted so first words are audible immediately
+            gain: 1.6,
             noise_floor_rms: 0.001,
         }
     }
@@ -164,7 +164,7 @@ impl AutomaticGainControl {
                 self.max_gain
             };
             let target = desired_rms.min(peak_cap);
-            let alpha = if target < self.gain { 0.35 } else { 0.16 };
+            let alpha = if target < self.gain { 0.24 } else { 0.11 };
             self.gain += (target - self.gain) * alpha;
         } else if peak * self.gain > 0.92 {
             // Sudden transient above threshold -> clamp fast.
@@ -272,9 +272,11 @@ pub fn apply_gain_in_place(frame: &mut [i16], gain: f32) {
     }
 }
 
-/// Real-time pure-Rust RNNoise suppressor (`nnnoiseless`) operating on 20ms (960-sample) 48 kHz frames.
+/// Real-time pure-Rust RNNoise suppressor (`nnnoiseless`) operating on 20ms (960-sample) 48 kHz frames,
+/// with a speech-preserving dry/wet blend so background noise is silenced without hollowing out voice harmonics.
 pub struct VoiceNoiseSuppressor {
     state: Box<DenoiseState<'static>>,
+    dry_mix: f32,
 }
 
 impl Default for VoiceNoiseSuppressor {
@@ -287,11 +289,13 @@ impl VoiceNoiseSuppressor {
     pub fn new() -> Self {
         Self {
             state: DenoiseState::new(),
+            dry_mix: 0.0,
         }
     }
 
     pub fn reset(&mut self) {
         self.state = DenoiseState::new();
+        self.dry_mix = 0.0;
     }
 
     /// Denoise a 960-sample (20ms @ 48 kHz) frame as two 480-sample RNNoise chunks.
@@ -311,17 +315,37 @@ impl VoiceNoiseSuppressor {
                 // nnnoiseless expects f32 values scaled to i16 range [-32768.0, 32767.0].
                 in_chunk[i] = input[offset + i] as f32;
             }
-            let vad = self.state.process_frame(&mut out_chunk, &in_chunk);
-            if vad.is_finite() {
-                max_vad = max_vad.max(vad.clamp(0.0, 1.0));
-            }
+            let raw_vad = self.state.process_frame(&mut out_chunk, &in_chunk);
+            let vad = if raw_vad.is_finite() {
+                raw_vad.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            max_vad = max_vad.max(vad);
+
+            // Preserve natural vocal air/presence during active speech (up to 28% dry blend)
+            // while keeping silence/background noise 100% denoised.
+            let prev_dry = self.dry_mix;
+            let target_dry = if vad >= 0.45 {
+                0.28
+            } else if vad <= 0.20 {
+                0.0
+            } else {
+                0.28 * ((vad - 0.20) / 0.25)
+            };
+            let alpha = if target_dry > self.dry_mix { 0.45 } else { 0.18 };
+            self.dry_mix += (target_dry - self.dry_mix) * alpha;
+
+            let inv_n = 1.0 / RNNOISE_FRAME_SAMPLES as f32;
             for i in 0..RNNOISE_FRAME_SAMPLES {
-                let s = out_chunk[i];
-                out[offset + i] = if s.is_finite() {
-                    s.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                let wet = if out_chunk[i].is_finite() {
+                    out_chunk[i]
                 } else {
-                    0
+                    0.0
                 };
+                let dry = prev_dry + (self.dry_mix - prev_dry) * (i as f32 * inv_n);
+                let s = wet * (1.0 - dry) + in_chunk[i] * dry;
+                out[offset + i] = s.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
             }
         }
 
@@ -400,8 +424,19 @@ impl VoiceActivityDetector {
     }
 }
 
-/// Streaming linear resampler with fractional phase accumulator for click-free conversion
-/// across arbitrary audio callback boundaries (e.g., 44.1 kHz / 96 kHz <-> 48 kHz).
+/// 4-point Catmull-Rom cubic interpolation between `y0, y1, y2, y3` at fractional offset `t` in `[0, 1]`.
+#[inline]
+fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * y1)
+        + (-y0 + y2) * t
+        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+}
+
+/// Streaming 4-point cubic (Catmull-Rom) resampler with fractional phase accumulator for crisp,
+/// click-free conversion across arbitrary audio callback boundaries (e.g., 44.1 kHz / 96 kHz <-> 48 kHz).
 #[derive(Debug, Clone)]
 pub struct SimpleResampler {
     in_rate: u32,
@@ -409,7 +444,8 @@ pub struct SimpleResampler {
     channels: usize,
     step: f64,
     pos: f64,
-    prev_frame: Vec<f32>,
+    prev2: Vec<f32>,
+    prev1: Vec<f32>,
 }
 
 impl SimpleResampler {
@@ -423,7 +459,8 @@ impl SimpleResampler {
             channels,
             step: in_rate as f64 / out_rate as f64,
             pos: 0.0,
-            prev_frame: vec![0.0; channels],
+            prev2: vec![0.0; channels],
+            prev1: vec![0.0; channels],
         }
     }
 
@@ -441,7 +478,36 @@ impl SimpleResampler {
 
     pub fn reset(&mut self) {
         self.pos = 0.0;
-        self.prev_frame.fill(0.0);
+        self.prev2.fill(0.0);
+        self.prev1.fill(0.0);
+    }
+
+    #[inline]
+    fn sample_f32(&self, input: &[f32], frames: usize, idx: isize, c: usize) -> f32 {
+        if idx == -2 {
+            self.prev2[c]
+        } else if idx == -1 {
+            self.prev1[c]
+        } else if idx < 0 {
+            self.prev2[c]
+        } else {
+            let clamped = (idx as usize).min(frames - 1);
+            input[clamped * self.channels + c]
+        }
+    }
+
+    #[inline]
+    fn sample_i16(&self, input: &[i16], frames: usize, idx: isize, c: usize) -> f32 {
+        if idx == -2 {
+            self.prev2[c]
+        } else if idx == -1 {
+            self.prev1[c]
+        } else if idx < 0 {
+            self.prev2[c]
+        } else {
+            let clamped = (idx as usize).min(frames - 1);
+            input[clamped * self.channels + c] as f32
+        }
     }
 
     /// Resample interleaved `f32` frames and append to `output`.
@@ -453,8 +519,12 @@ impl SimpleResampler {
         }
         if self.in_rate == self.out_rate {
             output.extend_from_slice(&input[..frames * ch]);
-            self.prev_frame
-                .copy_from_slice(&input[(frames - 1) * ch..frames * ch]);
+            if frames >= 2 {
+                self.prev2.copy_from_slice(&input[(frames - 2) * ch..(frames - 1) * ch]);
+            } else {
+                self.prev2.copy_from_slice(&self.prev1);
+            }
+            self.prev1.copy_from_slice(&input[(frames - 1) * ch..frames * ch]);
             return;
         }
 
@@ -463,27 +533,24 @@ impl SimpleResampler {
 
         let limit = (frames - 1) as f64;
         while self.pos < limit {
-            if self.pos < 0.0 {
-                let frac = (self.pos + 1.0) as f32;
-                let inv = 1.0 - frac;
-                for c in 0..ch {
-                    output.push(self.prev_frame[c] * inv + input[c] * frac);
-                }
-            } else {
-                let idx = self.pos as usize;
-                let frac = (self.pos - idx as f64) as f32;
-                let inv = 1.0 - frac;
-                let base0 = idx * ch;
-                let base1 = (idx + 1) * ch;
-                for c in 0..ch {
-                    output.push(input[base0 + c] * inv + input[base1 + c] * frac);
-                }
+            let idx = self.pos.floor() as isize;
+            let frac = (self.pos - idx as f64) as f32;
+            for c in 0..ch {
+                let y0 = self.sample_f32(input, frames, idx - 1, c);
+                let y1 = self.sample_f32(input, frames, idx, c);
+                let y2 = self.sample_f32(input, frames, idx + 1, c);
+                let y3 = self.sample_f32(input, frames, idx + 2, c);
+                output.push(catmull_rom(y0, y1, y2, y3, frac));
             }
             self.pos += self.step;
         }
 
-        self.prev_frame
-            .copy_from_slice(&input[(frames - 1) * ch..frames * ch]);
+        if frames >= 2 {
+            self.prev2.copy_from_slice(&input[(frames - 2) * ch..(frames - 1) * ch]);
+        } else {
+            self.prev2.copy_from_slice(&self.prev1);
+        }
+        self.prev1.copy_from_slice(&input[(frames - 1) * ch..frames * ch]);
         self.pos -= frames as f64;
     }
 
@@ -496,8 +563,15 @@ impl SimpleResampler {
         }
         if self.in_rate == self.out_rate {
             output.extend_from_slice(&input[..frames * ch]);
+            if frames >= 2 {
+                for c in 0..ch {
+                    self.prev2[c] = input[(frames - 2) * ch + c] as f32;
+                }
+            } else {
+                self.prev2.copy_from_slice(&self.prev1);
+            }
             for c in 0..ch {
-                self.prev_frame[c] = input[(frames - 1) * ch + c] as f32;
+                self.prev1[c] = input[(frames - 1) * ch + c] as f32;
             }
             return;
         }
@@ -507,35 +581,34 @@ impl SimpleResampler {
 
         let limit = (frames - 1) as f64;
         while self.pos < limit {
-            if self.pos < 0.0 {
-                let frac = (self.pos + 1.0) as f32;
-                let inv = 1.0 - frac;
-                for c in 0..ch {
-                    let v = self.prev_frame[c] * inv + input[c] as f32 * frac;
-                    output.push(v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
-                }
-            } else {
-                let idx = self.pos as usize;
-                let frac = (self.pos - idx as f64) as f32;
-                let inv = 1.0 - frac;
-                let base0 = idx * ch;
-                let base1 = (idx + 1) * ch;
-                for c in 0..ch {
-                    let v = input[base0 + c] as f32 * inv + input[base1 + c] as f32 * frac;
-                    output.push(v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
-                }
+            let idx = self.pos.floor() as isize;
+            let frac = (self.pos - idx as f64) as f32;
+            for c in 0..ch {
+                let y0 = self.sample_i16(input, frames, idx - 1, c);
+                let y1 = self.sample_i16(input, frames, idx, c);
+                let y2 = self.sample_i16(input, frames, idx + 1, c);
+                let y3 = self.sample_i16(input, frames, idx + 2, c);
+                let v = catmull_rom(y0, y1, y2, y3, frac);
+                output.push(v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
             }
             self.pos += self.step;
         }
 
+        if frames >= 2 {
+            for c in 0..ch {
+                self.prev2[c] = input[(frames - 2) * ch + c] as f32;
+            }
+        } else {
+            self.prev2.copy_from_slice(&self.prev1);
+        }
         for c in 0..ch {
-            self.prev_frame[c] = input[(frames - 1) * ch + c] as f32;
+            self.prev1[c] = input[(frames - 1) * ch + c] as f32;
         }
         self.pos -= frames as f64;
     }
 }
 
-/// Pure-Rust Opus VoIP encoder (`opus2` with `backend-mousiki`), 48 kHz mono.
+/// Official statically-linked Xiph `libopus` Fullband encoder (`opus2`), 48 kHz mono.
 pub struct OpusVoiceEncoder {
     encoder: Encoder,
 }
@@ -546,18 +619,15 @@ impl OpusVoiceEncoder {
     }
 
     pub fn with_bitrate(bitrate_bps: i32) -> Result<Self> {
-        let mut encoder = Encoder::new(VOICE_SAMPLE_RATE, Channels::Mono, Application::Voip)
-            .context("create Opus VoIP encoder")?;
+        // Pure CELT Fullband (0..20 kHz, 64 kbps) delivers crystal-clear Discord-grade voice
+        // without the 8 kHz Wideband telephone cutoff and avoids `mousiki 0.2.1`'s SILK+CELT hybrid bug.
+        let mut encoder = Encoder::new(VOICE_SAMPLE_RATE, Channels::Mono, Application::Audio)
+            .context("create Opus Fullband encoder")?;
         encoder
             .set_bitrate(Bitrate::Bits(bitrate_bps))
             .context("set Opus bitrate")?;
         encoder
-            .set_signal(Signal::Voice)
-            .context("set Opus voice signal hint")?;
-        // Pure SILK wideband (0..8 kHz speech) avoids a `mousiki 0.2.1` CELT hybrid-band
-        // lowband overlap bug in `celt/bands.rs` while preserving crisp VoIP speech + FEC.
-        encoder
-            .set_max_bandwidth(Bandwidth::Wideband)
+            .set_max_bandwidth(Bandwidth::Fullband)
             .context("set Opus max bandwidth")?;
         let _ = encoder.set_inband_fec(true);
         let _ = encoder.set_packet_loss_perc(5);
@@ -963,6 +1033,26 @@ mod tests {
         assert_eq!(plc.len(), OPUS_FRAME_SAMPLES);
         let (plc_rms, _) = compute_rms_and_db(&plc);
         assert!(plc_rms > 0.0, "PLC frame should continue signal energy");
+    }
+
+    #[test]
+    fn opus_fullband_preserves_high_frequency_speech_clarity() {
+        let mut codec = OpusVoiceCodec::new().expect("init Fullband OpusVoiceCodec");
+        // 12 kHz tone (above the 8 kHz Wideband cutoff!) — Fullband must preserve it cleanly.
+        let hf = sine_wave(12_000.0, VOICE_SAMPLE_RATE, OPUS_FRAME_SAMPLES * 20, 12_000.0);
+        let mut decoded_all = Vec::new();
+        for chunk in hf.as_chunks::<OPUS_FRAME_SAMPLES>().0 {
+            let pkt = codec.encode_i16(chunk).expect("encode Fullband 20ms frame");
+            assert!(!pkt.is_empty() && pkt.len() <= 300);
+            let pcm = codec.decode_i16(&pkt).expect("decode Fullband 20ms frame");
+            decoded_all.extend_from_slice(&pcm);
+        }
+        let (in_rms, _) = compute_rms_and_db(&hf[OPUS_FRAME_SAMPLES * 4..]);
+        let (out_rms, _) = compute_rms_and_db(&decoded_all[OPUS_FRAME_SAMPLES * 4..]);
+        assert!(
+            out_rms > in_rms * 0.55,
+            "Fullband Opus must preserve 12 kHz clarity (not brickwall at 8 kHz): in={in_rms}, out={out_rms}"
+        );
     }
 
     #[test]

@@ -32,11 +32,25 @@ pub fn handle_ipc_message(backend: Arc<AppBackend>, raw: String) {
 
     std::thread::Builder::new()
         .name(format!("lc-ipc-{cmd}"))
-        .spawn(move || match run_command(&backend, &cmd, &args) {
-            Ok(result) => backend.send_reply_ok(id, result),
-            Err(e) => {
-                tracing::warn!("IPC command {cmd} failed: {e:#}");
-                backend.send_reply_err(id, clean_error(&e.to_string()));
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_command(&backend, &cmd, &args)
+            }));
+            match outcome {
+                Ok(Ok(result)) => backend.send_reply_ok(id, result),
+                Ok(Err(e)) => {
+                    tracing::warn!("IPC command {cmd} failed: {e:#}");
+                    backend.send_reply_err(id, clean_error(&e.to_string()));
+                }
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("unexpected internal error");
+                    tracing::error!("IPC command {cmd} panicked: {msg}");
+                    backend.send_reply_err(id, format!("Internal error: {msg}"));
+                }
             }
         })
         .ok();
